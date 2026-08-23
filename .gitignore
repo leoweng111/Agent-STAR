@@ -24,16 +24,14 @@ __pycache__
 
 .python-version
 pyrightconfig.json
-*/output/ 
+output/
 
-RL/ 
-*/trajectory/ 
-*/logs/ 
-*/taubench/ 
-*/taubench 
+# RL/
+output_traj/
+trajectory/
+logs/
+taubench/
 
-/backup_data/ 
-*/backup_data/ 
+backup_data/
 
-/backup_scripts/
-*/backup_scripts/
+backup_scripts/

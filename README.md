@@ -4,6 +4,8 @@
    <a href="https://arxiv.org/abs/2603.21972"><img src="https://img.shields.io/badge/📝-Paper-blue" height="25"></a>
    <a href="https://huggingface.co/datasets/xxwu/Agent-STAR-TravelDataset"><img src="https://img.shields.io/badge/🤗-Dataset-green" height="25"></a>
    <a href="https://huggingface.co/collections/xxwu/agent-star"><img src="https://img.shields.io/badge/🚀-Models-yellow" height="25"></a>
+   <a href="RL/README_AGENTSTAR_RL.md"><img src="https://img.shields.io/badge/🏋️-RL_Training-orange" height="25"></a>
+   <img src="https://img.shields.io/badge/EMNLP-2026-red" height="25">
 </p>
 
 
@@ -31,13 +33,29 @@ We use [TravelPlanner](https://github.com/OSU-NLP-Group/TravelPlanner/) as a lon
 
 ### 🎙️ News 
 
+🎉 **[2026-08-22]** Our paper is **accepted by EMNLP 2026**!
+
+🏋️ **[2026-08-22]** We release the **full RL training framework and scripts** under [`RL/`](RL/), covering TravelPlanner RL training and out-of-domain inference on BrowseComp-Plus and Knowledge-Intensive QA.
+
 📑 **[2026-03-24]** Our paper is released on arXiv!
 
 🌱 **[2026-03-23]** We release the data synthesis and inference framework of our STAR-pipeline, along with three STAR-SFT models and three STAR-RL models. 
 
-> 👀 Stay tuned for continuous updates, new STAR checkpoints, RL training frameworks, and RL scripts will be added over time!
+> 👀 Stay tuned for continuous updates, new STAR checkpoints will be added over time!
 
---- 
+---
+
+<div align="center">
+
+### 🏋️ RL code is live — start here
+
+**[📘 RL Guide (English)](RL/README_AGENTSTAR_RL.md)** &nbsp;•&nbsp; **[📗 RL 使用文档 (中文)](RL/README_AGENTSTAR_RL_zh.md)**
+
+*Environment setup · reward configuration · training scripts for 1.5B / 3B / 7B · checkpoint export · OOD inference*
+
+</div>
+
+---
 
 ## 📖 Table of Contents 
 
@@ -45,6 +63,7 @@ We use [TravelPlanner](https://github.com/OSU-NLP-Group/TravelPlanner/) as a lon
 - [🔧 Environment](#-environment)
 - [🤗 Model](#-model)
 - [🚀 Run Inference](#-run-inference)
+- [🏋️ RL Training](#rl-training)
 - [📮 Contact](#-contact)
 - [🙏 Acknowledgements](#-acknowledgements)
 
@@ -171,7 +190,7 @@ We provide ready-to-use scripts under `Inference/scripts/`:
   `--use_custom_query --input_file YOUR_FILE.jsonl`.
 
 * **Step 2: Post-processing to format plans into the evaluation JSON**
-   
+  
   Set the DashScope API key used by `Inference/utils.py`:
 
   ```shell
@@ -198,6 +217,78 @@ We provide ready-to-use scripts under `Inference/scripts/`:
   * Test set: 
   
     Use the official TravelPlanner [leaderboard](https://huggingface.co/spaces/osunlp/TravelPlannerLeaderboard)
+
+
+<a id="rl-training"></a>
+
+## 🏋️ RL Training
+
+The RL code lives under [`RL/`](RL/), built on [rLLM](https://github.com/rllm-org/rllm/) with a lightly patched `verl==0.5.0` vendored in `RL/verl/`.
+
+> 📘 **Full documentation: [RL Guide (English)](RL/README_AGENTSTAR_RL.md) · [RL 使用文档 (中文)](RL/README_AGENTSTAR_RL_zh.md)**
+>
+> The guides cover the local sandbox database, reward/API configuration, the complete variable cheat sheet, training dynamics, checkpoint export, and OOD inference.
+
+### Quick start
+
+* **Step 1: Set up the environment**
+
+  ```shell
+  conda create -n rllm_0511 python=3.10 && conda activate rllm_0511
+  cd RL
+  bash scripts/install_verl.sh
+  pip install -e .
+  pip install swanlab
+  ```
+
+  `RL/rllm_env.txt` records a known-good, fully reproducible environment.
+
+* **Step 2: Verify tools and reward**
+
+  TravelPlanner tools read from the local sandbox at `rllm/tools/travel_tools/database/`. Smoke-test before training:
+
+  ```shell
+  export DEEPSEEK_API_KEY="YOUR_DEEPSEEK_API_KEY"   # used by the reward formatter
+  python3 -m rllm.rewards.travel_reward
+  python3 -m rllm.tools.travel_tools.search_restaurant
+  ```
+
+* **Step 3: Launch training**
+
+  Pick a script, fill in the model / data / logging variables at the top, then run it. Starting from a [STAR-SFT checkpoint](#-model) is recommended.
+
+  ```shell
+  bash examples/travel/3b_scripts/train_qwen2_5_sft_3b_curriculum.sh
+  ```
+
+  Scripts follow the paper's scale-aware recipe — the staged **Curriculum** reward for smaller models, the dense **Sum** reward with GRPO at 7B:
+
+  | Scale | Script | Reward | Algorithm |
+  |---|---|---|---|
+  | 1.5B | `examples/travel/1_5b_scripts/train_qwen2_5_sft_1_5b_curriculum.sh` | Curriculum | GRPO |
+  | 3B | `examples/travel/3b_scripts/train_qwen2_5_sft_3b_curriculum.sh` | Curriculum | GRPO |
+  | 3B | `examples/travel/3b_scripts/train_qwen2_5_sft_3b_macro.sh` | Macro | GRPO |
+  | 3B | `examples/travel/3b_scripts/train_qwen2_5_sft_3b_macro_arpo.sh` | Macro | ARPO |
+  | 3B | `examples/travel/3b_scripts/train_qwen2_5_sft_3b_macro_dapo.sh` | Macro | DAPO |
+  | 7B | `examples/travel/7b_scripts/train_qwen2_5_sft_7b_sum.sh` | Sum | GRPO |
+
+  Reward designs are switched via `REWARD_TYPE`: `SUM`, `MACRO`, `SUCCESS`, and `PLANNER_R1` for the Curriculum reward, which additionally requires `TOTAL_STEPS`.
+
+* **Step 4: Export the checkpoint**
+
+  ```shell
+  cd helper
+  python3 convert_safetensor.py --local_dir /PATH/TO/SAVE_FOLDER/global_step_140/actor
+  ```
+
+### Out-of-domain inference
+
+To check whether the tool-use ability transfers beyond TravelPlanner, we evaluate on two retrieval-heavy suites. Both need at least 2 GPUs and their own corpus/index download — see the [RL Guide](RL/README_AGENTSTAR_RL.md#-ood-inference) for details.
+
+| Task | Location | Benchmarks |
+|---|---|---|
+| Deep research | `RL/examples/deepresearch/` | BrowseComp-Plus |
+| Knowledge-intensive QA | `RL/examples/searchqa/` | `nq`, `triviaqa`, `popqa`, `hotpotqa`, `2wikimultihopqa`, `musique`, `bamboogle` |
 
 
 # 📮 Contact
