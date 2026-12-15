@@ -1,0 +1,20 @@
+notes/01-ReAct框架实现解读.md
+  s_3bb97be256326a::t_a62252dc1b4237 290-309
+  s_3bb97be256326a::t_f65273bd088dad 1-289,310-561
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.56-trip",
+  "base_commit_sha": "dce9787871a2da6de90f4caf0e949bca2093f10b",
+  "prompts": {},
+  "sessions": {
+    "s_3bb97be256326a": {
+      "agent_id": {
+        "tool": "chengxiaobang",
+        "id": "s_pf2biqjudbu9",
+        "model": "DeepSeek-V4.1-Flash"
+      },
+      "human_author": "wengla <wengla@trip.com>"
+    }
+  }
+}
