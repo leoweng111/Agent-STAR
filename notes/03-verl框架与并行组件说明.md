@@ -3,7 +3,8 @@
 > 仓库：`WxxShirley/Agent-STAR`  
 > 分支：`reading-notes`  
 > 代码范围：`RL/verl/`、`RL/rllm/`、`RL/examples/travel/`  
-> 目标：先建立对 `verl` 的整体认识，再把 `FSDP`、`FSDP2`、`Megatron` 这些并行训练后端和实际代码对应起来。
+> 目标：先建立对 `verl` 的整体认识，再把 `FSDP`、`FSDP2`、`Megatron` 这些并行训练后端和实际代码对应起来。  
+> 如果你是第一次接触 Ray / verl / Worker 这些概念，可以先跳到文末第 8 节“初学者补充”。
 
 ---
 
@@ -765,3 +766,644 @@ Actor 更新也换成 Megatron 版本：`RL/verl/verl/workers/actor/megatron_act
 | Critic | 价值模型；PPO 需要，GRPO 不需要 |
 | RefPolicy | 参考策略；用于 KL 约束 |
 | RewardModel | 学习出的奖励模型；Travel 直接用环境 reward |
+
+---
+
+## 8. 初学者补充：Ray、verl 与这些概念彻底拆解
+
+> 如果你第一次接触 Ray / verl / 分布式训练，建议先读这一节；它不假设你懂 Ray，也不假设你懂分布式训练。
+
+### 8.1 Ray 是什么：先把它和 RL 彻底分开
+
+**Ray 不是强化学习框架，也不是模型训练框架。**  
+Ray 是一个**分布式计算框架**，只负责下面这些“基础设施”问题：
+
+- 怎么在多台机器 / 多张 GPU 上启动进程；
+- 怎么把某个 Python 类放到远程进程里运行；
+- 怎么从主进程调用远程对象的方法；
+- 怎么记录“这个远程进程占用了 1 张 GPU”；
+- 怎么等远程任务结束并拿到返回值。
+
+它完全不知道什么是 Actor、Critic、GRPO、reward、advantage。
+
+#### 8.1.1 一个最小 Ray 例子
+
+```python
+import ray
+
+ray.init()  # 启动/连接 Ray 集群；单机运行时就是本机 Ray 集群
+
+@ray.remote(num_cpus=1)
+class Adder:
+    def __init__(self, base):
+        self.base = base
+
+    def add(self, x):
+        return self.base + x
+
+# 1. 在 Ray 里创建一个远程对象（Actor）
+actor = Adder.remote(10)
+
+# 2. 调用远程方法；注意 .remote() 只是“提交任务”，不会马上返回结果
+future = actor.add.remote(5)
+
+# 3. 用 ray.get 等待并拿结果
+print(ray.get(future))  # 输出 15
+```
+
+把自己想象成“老板”，Ray 是“外包调度平台”：
+
+| Ray 术语 | 类比 | 在代码里 |
+|---|---|---|
+| `ray.init()` | 把调度平台启动/连上 | 主进程开始时调用 |
+| `@ray.remote` | 给某个类/函数贴上“可远程执行”标签 | `@ray.remote(num_cpus=1)` |
+| Actor | 平台里一个真实存在的远程对象，有自己的状态 | `TaskRunner.remote()`、`AsyncActorRolloutRefWorker.remote()` |
+| ActorHandle | 你在本地拿到的“遥控器”，不是对象本身 | `runner = TaskRunner.remote()` 里的 `runner` |
+| `.remote(...)` | 把调用提交给远程对象，异步执行 | `runner.run.remote(config)`、`worker.update_actor.remote(batch)` |
+| `ObjectRef` / future | 一张“取货单”，代表未来会有的结果 | `ref = runner.run.remote(config)` |
+| `ray.get(ref)` | 拿取货单去等结果；会阻塞当前进程 | `ray.get(runner.run.remote(config))` |
+| `num_cpus` / `num_gpus` | 这个远程对象需要占多少资源 | `@ray.remote(num_cpus=1)` |
+| Placement Group | 提前向 Ray 预订一批资源/工位 | `RayResourcePool` / `RayWorkerGroup` 创建时使用 |
+
+#### 8.1.2 Ray 在 Agent-STAR 里的几个实际位置
+
+**（1）TaskRunner 本身是 Ray Actor**
+
+`RL/rllm/trainer/verl/train_agent_ppo.py`：
+
+```python
+@ray.remote(num_cpus=1)
+class TaskRunner:
+    ...
+```
+
+`AgentTrainer._train_with_verl()` 里：
+
+```python
+runner = TaskRunner.remote()
+ray.get(
+    runner.run.remote(
+        config=self.config,
+        agent_class=self.agent_class,
+        env_class=self.env_class,
+        ...
+    )
+)
+```
+
+翻译成 Ray 语言：
+
+- `TaskRunner.remote()`：在 Ray 里创建一个 `TaskRunner` Actor；
+- `runner.run.remote(...)`：把 `TaskRunner.run()` 作为一个远程任务提交给这个 Actor；
+- `ray.get(...)`：主进程等待远程任务结束。
+
+**（2）Worker 类也是 Ray Actor 类**
+
+`TaskRunner.run()` 里：
+
+```python
+role_worker_mapping = {
+    Role.ActorRollout: ray.remote(actor_rollout_cls),
+    Role.Critic: ray.remote(CriticWorker),
+}
+```
+
+注意：`ray.remote(actor_rollout_cls)` 只是把一个普通 Python 类包装成 **Ray ActorClass**，还没有创建实例。真正创建实例是在 `trainer.init_workers()` 里，由 `RayWorkerGroup` 调用 `ActorClass.remote(...)` 创建多个 GPU worker。
+
+**（3）RayWorkerGroup 管理一组 Worker Actor**
+
+`RL/verl/verl/single_controller/ray/base.py` 中 `RayWorkerGroup._init_with_resource_pool()` 会：
+
+- 根据 `resource_pool` 获取 placement group；
+- 给每个 worker 设置环境变量 `WORLD_SIZE`、`RANK`、`LOCAL_RANK`；
+- 用 `ray_cls_with_init(...)` 创建 worker actor；
+- 把 actor handle 存进 `self._workers`。
+
+所以一个 `RayWorkerGroup` 不是 GPU 上的模型工人本身，而是**控制器这边管理一组 worker actor 的“遥控器组”**。
+
+### 8.2 Ray 和 verl 是什么关系
+
+用三层来理解：
+
+```text
+┌─────────────────────────────────────────────────────────────┐
+│ Agent-STAR / rllm                                           │
+│ AgentTrainer、TaskRunner、AgentPPOTrainer、TravelAgentFormat │
+│ TravelToolEnvironment、reward_fn、AsyncAgentExecutionEngine  │
+└──────────────────────────────┬──────────────────────────────┘
+                               │ 使用
+┌──────────────────────────────▼──────────────────────────────┐
+│ verl                                                        │
+│ RL 训练框架：Role、Worker、WorkerGroup、RayPPOTrainer        │
+│ DataProto、compute_advantage、GRPO/PPO、FSDP/Megatron worker │
+└──────────────────────────────┬──────────────────────────────┘
+                               │ 使用
+┌──────────────────────────────▼──────────────────────────────┐
+│ Ray                                                         │
+│ 分布式执行层：Actor、远程调用、ObjectRef、placement group     │
+│ GPU 资源调度、多机多进程管理                                 │
+└─────────────────────────────────────────────────────────────┘
+```
+
+更具体地说：
+
+| 层次 | 它关心什么 | 它不关心什么 |
+|---|---|---|
+| Ray | 远程进程、CPU/GPU 资源、远程方法调用、消息/对象传输 | 什么是 Actor、Critic、GRPO |
+| verl | RL 训练流程、Role/Worker/WorkerGroup、DataProto、算法实现 | 具体业务是否是 Travel Agent |
+| rllm / Agent-STAR | Travel Agent 的多轮 ReAct、工具调用、reward、轨迹转换 | 底层 GPU 怎么切分、Ray 怎么调度 |
+
+因此可以这样记：
+
+- **Ray 是基础设施**：管“进程和资源”；
+- **verl 是 RL 框架**：管“怎么做强化学习训练”；
+- **rllm / Agent-STAR 是业务接入层**：管“Travel Agent 怎么和环境交互”。
+
+### 8.3 强化学习概念 ↔ verl 概念对照表
+
+这一张表是把“RL 书里的词”翻译成“verl 代码里的词”的关键。
+
+| 强化学习里叫什么 | 直觉 | verl 里对应什么 | Agent-STAR 代码位置 |
+|---|---|---|---|
+| 策略模型 πθ | 要训练、会被更新的那个模型 | `Actor` / `ActorRollout` | `ActorRolloutRefWorker`、`dp_actor.py`、`megatron_actor.py` |
+| 采样/生成动作 | 用当前策略生成回答或轨迹 | `Rollout` | `ActorRolloutRefWorker` 的 rollout 部分、vLLM/SGLang/HF |
+| 价值函数 V(s) | 评估状态好坏，算 GAE | `Critic` / `CriticWorker` | PPO 才需要；GRPO 不需要 |
+| 参考策略 πref | 防止新策略跑太偏，用于 KL | `RefPolicy` | 只有 KL 才需要 |
+| 奖励函数 R | 给轨迹打分 | 环境里的 `reward_fn`；或 `RewardModel` | Travel 用 `macro_travel_reward_fn` 等 |
+| 优势函数 Â | 比基线好多少 | `Advantage`，由 `adv_estimator` 计算 | `compute_grpo_outcome_advantage` |
+| 策略损失 | 用来更新 πθ 的 loss | `compute_policy_loss` | `dp_actor.update_policy` |
+| 一个 batch 的数据 | prompt / response / mask / reward | `DataProto` | `AgentPPOTrainer`、`ray_trainer` |
+| 训练循环 | 采样→奖励→优势→更新 | `Trainer` | `RayPPOTrainer`、`AgentPPOTrainer.fit_agent` |
+| GPU 上的计算进程 | 装模型、做 forward/backward | `Worker` | `ActorRolloutRefWorker`、`CriticWorker` |
+| 一组 GPU 计算进程 | 统一调用多个 worker | `WorkerGroup` | `RayWorkerGroup` |
+| GPU 资源 | 哪些卡可用 | `ResourcePool` | `ResourcePoolManager`、`RayResourcePool` |
+| Agent 与环境的交互流程 | 谁先调用谁、怎么多轮交互 | 由 `Trainer` 或 `Workflow` 编排 | `AgentPPOTrainer` 或 `AgentWorkflowPPOTrainer` |
+
+要特别注意：**不是所有 RL 概念在 verl 里都同时启用**。
+
+例如 Agent-STAR 默认配置：
+
+- 有 `ActorRollout`：策略模型既训练也生成；
+- 没有实际使用的 `Critic`：GRPO 不需要价值网络；
+- 没有 `RefPolicy`：`use_kl_loss=False`、`use_kl_in_reward=False`；
+- 没有 `RewardModel`：Travel 用环境 reward_fn 直接打分；
+- 有 `Rollout`：但走的是 vLLM 异步 rollout，不是单独的 `Role.Rollout` 训练组。
+
+### 8.4 逐个拆开：Role、ActorRollout、Critic、RefPolicy、Worker 类
+
+#### 8.4.1 `Role` 是什么？它是不是模型？
+
+不是。`Role` 只是 **verl 里的逻辑角色标签**，本质是一个枚举（字典的 key）：
+
+```python
+class Role(Enum):
+    Actor = 0
+    Rollout = 1
+    ActorRollout = 2
+    Critic = 3
+    RefPolicy = 4
+    RewardModel = 5
+    ActorRolloutRef = 6
+```
+
+它回答的是：“在资源配置表里，这个位置叫 Actor、Critic 还是 RefPolicy？”
+
+`Role` 本身不包含任何模型权重、不执行计算。真正干活的是它映射到的 `Worker` 类。
+
+`TaskRunner` 里三张表的区别再强调一次：
+
+```text
+role_worker_mapping[Role.ActorRollout] = ray.remote(AsyncActorRolloutRefWorker)
+    ↑ 角色 -> 用哪个 Worker 类
+
+resource_pool_spec["global_pool"] = [8]
+    ↑ 资源池 -> 有多少 GPU
+
+mapping[Role.ActorRollout] = "global_pool"
+    ↑ 角色 -> 去哪个资源池申请 GPU
+```
+
+所以一个 `Role` 要真正变成 GPU 上的进程，需要经过：
+
+```text
+Role
+  → 查 role_worker_mapping 得到 Worker 类
+  → 查 mapping 得到 ResourcePool
+  → RayWorkerGroup 在 ResourcePool 里创建 Worker Actor
+```
+
+#### 8.4.2 `ActorRollout` 是什么？是两个模型吗？
+
+不是两个模型。`ActorRollout` 表示 **Actor + Rollout 合并的 hybrid engine**：
+
+- 同一个策略模型（同一份权重）既用于训练更新（Actor），也用于生成采样（Rollout）；
+- 配置里 `actor_rollout_ref.hybrid_engine=True` 表示使用这种混合引擎；
+- `AgentPPOTrainer.__init__` 里还有断言要求 `hybrid_engine=True`。
+
+它和“Actor + Rollout 两个独立模型”的区别：
+
+| 方式 | 模型权重 | 典型用途 |
+|---|---|---|
+| `Actor` + `Rollout` 分开 | 两份 | 某些解耦部署 |
+| `ActorRollout`（hybrid） | 同一份权重 | verl/Agent-STAR 默认，显存更省、同步更直接 |
+
+所以在 `TaskRunner` 中：
+
+```python
+role_worker_mapping = {
+    Role.ActorRollout: ray.remote(actor_rollout_cls),
+    Role.Critic: ray.remote(CriticWorker),
+}
+```
+
+这里没有单独的 `Role.Rollout`，因为 Actor 和 Rollout 合在 `Role.ActorRollout` 里了。
+
+#### 8.4.3 `ActorRolloutRefWorker` 和 `AsyncActorRolloutRefWorker`
+
+这两个都是 **Worker 类**（真正在 GPU 上加载模型的远程 actor 实现），不是算法，也不是 Role。
+
+先看 `ActorRolloutRefWorker`：它一个类可以扮演多个子角色，具体取决于构造时传入的 `role` 字符串。`RL/verl/verl/workers/fsdp_workers.py:146-150`：
+
+```python
+assert self.role in ["actor", "rollout", "ref", "actor_rollout", "actor_rollout_ref"]
+
+self._is_actor = self.role in ["actor", "actor_rollout", "actor_rollout_ref"]
+self._is_rollout = self.role in ["rollout", "actor_rollout", "actor_rollout_ref"]
+self._is_ref = self.role in ["ref", "actor_rollout_ref"]
+```
+
+含义：
+
+- 如果 `role="actor_rollout"`：它同时负责训练 forward/backward 和 rollout；
+- 如果 `role="ref"`：它只作为参考模型；
+- 如果 `role="actor_rollout_ref"`：三种能力都打开。
+
+再看 `AsyncActorRolloutRefWorker`：它继承自 `ActorRolloutRefWorker`，是**异步 rollout 版本**（`fsdp_workers.py:1653-1708`）：
+
+- 普通同步版本的 `generate_sequences` 可以直接批量生成；
+- 异步版本把 rollout 交给异步 vLLM/SGLang 服务，自己提供 `execute_method`、`generate`、`chat_completion`、`wake_up`、`sleep` 等接口；
+- 当配置 `actor_rollout_ref.rollout.mode="async"` 时，`TaskRunner` 就会选择它：
+
+```python
+actor_rollout_cls = (
+    AsyncActorRolloutRefWorker
+    if config.actor_rollout_ref.rollout.mode == "async"
+    else ActorRolloutRefWorker
+)
+```
+
+它不会改变 GRPO/PPO 算法，只是改变“生成 token 的执行方式”：同步批量生成 vs 异步服务生成。
+
+#### 8.4.4 `Critic` 和 `CriticWorker`
+
+`Critic` 是价值网络，用来估计 $V(s)$，在 PPO/GAE 里算 advantage：
+
+```text
+GAE: A_t = δ_t + γλ δ_{t+1} + ...
+δ_t = r_t + γ V(s_{t+1}) - V(s_t)
+```
+
+`verl` 里的 `CriticWorker` 就是加载价值模型并在 GPU 上执行 `compute_values` / `update_critic` 的 Worker。
+
+但在 Agent-STAR 默认的 GRPO 路径里：
+
+```python
+algorithm.adv_estimator=grpo
+```
+
+`RayPPOTrainer.__init__` 会根据它设置：
+
+```python
+if self.config.algorithm.adv_estimator == AdvantageEstimator.GAE:
+    self.use_critic = True
+elif ... GRPO ...:
+    self.use_critic = False
+```
+
+所以：
+
+- `TaskRunner` 仍然会把 `Role.Critic` 写进 `role_worker_mapping`，因为这是通用的静态配置；
+- 但 `RayPPOTrainer.init_workers()` 只有在 `self.use_critic=True` 时才真正创建 `critic_wg`；
+- GRPO 的 `fit_agent()` 里也不会调用 `update_critic`。
+
+所以**看到 `Role.Critic` 在代码里，不等于这次训练真的用了 Critic**。
+
+#### 8.4.5 `RefPolicy` 是什么？什么时候需要？
+
+`RefPolicy` 是参考策略（reference policy），通常来自 SFT 后的初始模型，用来做 KL 约束：
+
+```text
+KL(πθ || πref)
+```
+
+`verl` 里只有下面任意一个开关打开时才需要它：
+
+```python
+if config.algorithm.use_kl_in_reward or config.actor_rollout_ref.actor.use_kl_loss:
+    role_worker_mapping[Role.RefPolicy] = ray.remote(ActorRolloutRefWorker)
+    mapping[Role.RefPolicy] = global_pool_id
+```
+
+- `use_kl_in_reward=True`：把 KL 加到 token-level reward 里；
+- `actor.use_kl_loss=True`：把 KL 加到 actor policy loss 里。
+
+Agent-STAR 默认：
+
+```text
+actor.use_kl_loss=False
+algorithm.use_kl_in_reward=False
+```
+
+所以默认不创建 RefPolicy，也不计算 `ref_log_prob`。
+
+#### 8.4.6 `use_workflow` 到底是什么？
+
+`use_workflow` 不是 RL 算法开关，它是 **verl/rllm 选择训练器类型的开关**：
+
+```python
+use_workflow = config.rllm.workflow.get("use_workflow", False)
+
+if use_workflow:
+    trainer = AgentWorkflowPPOTrainer(...)
+else:
+    trainer = AgentPPOTrainer(...)
+```
+
+两条路线的区别：
+
+| 路径 | Trainer | 谁负责 Agent 和 Env 的交互 | 配置 |
+|---|---|---|---|
+| `use_workflow=False`（Travel 默认） | `AgentPPOTrainer` | `AgentPPOTrainer.fit_agent()` 直接调用 `generate_agent_trajectory()` | 直接传 `agent_class` + `env_class` |
+| `use_workflow=True` | `AgentWorkflowPPOTrainer` | 由 `workflow_class`（例如 `single_turn_workflow`）封装交互流程 | 需要 `workflow_class` / `workflow_args` |
+
+两者**共用同一套 Role、Worker、ResourcePool 和 RL 算法**；区别只是“多轮交互流程由谁编排”。
+
+### 8.5 这些概念怎么组成一次真实训练？
+
+把前面的概念按执行顺序串起来：
+
+#### 第 1 步：配置决定三件事
+
+```yaml
+actor_rollout_ref:
+  actor:
+    strategy: fsdp          # 训练后端：FSDP
+  rollout:
+    mode: async             # 异步 rollout
+    name: vllm              # 生成引擎：vLLM
+    n: 8                    # 每个 prompt 采 8 条轨迹
+
+algorithm:
+  adv_estimator: grpo       # 优势估计算法：GRPO
+  use_kl_in_reward: false   # 不用 KL reward
+```
+
+#### 第 2 步：TaskRunner 选择 Worker 类和角色映射
+
+`TaskRunner.run()` 里：
+
+```python
+# 1. 选 Worker 类
+actor_rollout_cls = (
+    AsyncActorRolloutRefWorker
+    if config.actor_rollout_ref.rollout.mode == "async"
+    else ActorRolloutRefWorker
+)
+ray_worker_group_cls = RayWorkerGroup
+
+# 2. 角色 -> Worker 类
+role_worker_mapping = {
+    Role.ActorRollout: ray.remote(actor_rollout_cls),
+    Role.Critic: ray.remote(CriticWorker),
+}
+
+# 3. 资源池规格
+resource_pool_spec = {
+    "global_pool": [config.trainer.n_gpus_per_node] * config.trainer.nnodes,
+}
+
+# 4. 角色 -> 资源池
+mapping = {
+    Role.ActorRollout: "global_pool",
+    Role.Critic: "global_pool",
+}
+
+# 5. 封装资源管理器
+resource_pool_manager = ResourcePoolManager(
+    resource_pool_spec=resource_pool_spec,
+    mapping=mapping,
+)
+```
+
+#### 第 3 步：创建 Trainer
+
+```python
+trainer = AgentPPOTrainer(
+    config=config,
+    tokenizer=tokenizer,
+    role_worker_mapping=role_worker_mapping,
+    resource_pool_manager=resource_pool_manager,
+    ray_worker_group_cls=ray_worker_group_cls,
+    reward_fn=reward_fn,
+    val_reward_fn=val_reward_fn,
+    env_class=env_class,
+    agent_class=agent_class,
+    env_args=env_args,
+    agent_args=agent_args,
+)
+```
+
+此时还没有真正启动 GPU worker，只是把“怎么创建 worker”的配置交给 Trainer。
+
+#### 第 4 步：`init_workers()` 真正创建 GPU Worker
+
+`RayPPOTrainer.init_workers()` 的关键步骤（`RL/verl/verl/trainer/ppo/ray_trainer.py:830-932`）：
+
+```python
+# 1. 创建 Ray 资源池
+self.resource_pool_manager.create_resource_pool()
+
+# 2. 把角色 Worker 类包装成 Ray 远程类
+resource_pool = self.resource_pool_manager.get_resource_pool(Role.ActorRollout)
+actor_rollout_cls = RayClassWithInitArgs(
+    cls=self.role_worker_mapping[Role.ActorRollout],
+    config=self.config.actor_rollout_ref,
+    role="actor_rollout",
+)
+self.resource_pool_to_cls[resource_pool]["actor_rollout"] = actor_rollout_cls
+
+# 3. 把同一个资源池里的角色组合成 colocated worker，并 spawn WorkerGroup
+for resource_pool, class_dict in self.resource_pool_to_cls.items():
+    worker_dict_cls = create_colocated_worker_cls(class_dict=class_dict)
+    wg_dict = self.ray_worker_group_cls(
+        resource_pool=resource_pool,
+        ray_cls_with_init=worker_dict_cls,
+        **wg_kwargs,
+    )
+    spawn_wg = wg_dict.spawn(prefix_set=class_dict.keys())
+    all_wg.update(spawn_wg)
+
+# 4. 取 ActorRollout 的 WorkerGroup，初始化模型
+self.actor_rollout_wg = all_wg["actor_rollout"]
+self.actor_rollout_wg.init_model()
+
+# 5. 异步 rollout 时创建 AgentLoopManager
+if self.config.actor_rollout_ref.rollout.mode == "async":
+    self.async_rollout_manager = AgentLoopManager(
+        config=self.config,
+        worker_group=self.actor_rollout_wg,
+    )
+```
+
+翻译一下：
+
+- `create_colocated_worker_cls`：把同一个资源池上的多个角色类合成一个 `WorkerDict`，让一个物理 Ray Actor 里可以同时挂多个逻辑角色；
+- `RayWorkerGroup(...)`：在 `resource_pool` 上创建一组 Ray Worker Actor；
+- `spawn(prefix_set=...)`：根据角色前缀拆出逻辑上的子 WorkerGroup（比如 `actor_rollout`、`critic`）；
+- `actor_rollout_wg.init_model()`：远程调用每个 GPU worker 的 `init_model()`，加载 FSDP/Megatron 模型；
+- `AgentLoopManager`：异步 rollout 的服务管理器，后面 `VerlEngine` 通过它调用 vLLM 生成。
+
+#### 第 5 步：`fit_agent()` 中使用 WorkerGroup
+
+训练循环里有三类典型调用：
+
+```python
+# 1. 生成轨迹：走 AsyncAgentExecutionEngine → VerlEngine → AgentLoopManager → vLLM
+final_gen_batch_output, generate_metrics = self.generate_agent_trajectory(...)
+
+# 2. 计算 old_log_prob：WorkerGroup 远程调用 GPU worker 的 compute_log_prob
+old_log_prob = self.actor_rollout_wg.compute_log_prob(batch)
+
+# 3. 更新 actor：WorkerGroup 远程调用 GPU worker 的 update_actor
+actor_output = self.actor_rollout_wg.update_actor(batch)
+```
+
+最值得理解的是第 3 条：
+
+```text
+trainer.actor_rollout_wg.update_actor(batch)
+        │
+        │  RayWorkerGroup 作为“遥控器组”，把方法调用分发给各个 worker
+        ▼
+Ray GPU Actor #0..N: AsyncActorRolloutRefWorker.update_actor(batch)
+        │
+        │  每个 worker 在自己的 GPU 上执行
+        ▼
+fsdp_workers.py / megatron_workers.py 的 update_actor()
+        │
+        ▼
+dp_actor.py / megatron_actor.py 的 update_policy()
+        │
+        ▼
+compute_policy_loss() → backward() → optimizer.step()
+```
+
+所以 `actor_rollout_wg` 本身不是 GPU 模型，它只是**控制器侧调用 GPU Worker 的代理 / 遥控器组**。
+
+#### 第 6 步：`@register` 决定“怎么分发”
+
+`verl` 的 Worker 方法上经常有：
+
+```python
+@register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
+def update_actor(self, data: DataProto):
+```
+
+几个常见 `dispatch_mode` 的直觉：
+
+| dispatch mode | 含义 |
+|---|---|
+| `ONE_TO_ALL` | 每个 worker 都执行一次，例如 `init_model` |
+| `DP_COMPUTE_PROTO` | 按数据并行切分 `DataProto`，每个 worker 处理一份数据 |
+| `DIRECT_ROLLOUT_METHOD` | 直接调用 rollout 服务，比如异步 vLLM 的 `generate` / `chat_completion` |
+
+`RayWorkerGroup` 会按照装饰器标记，把一次调用拆成多个远程调用并汇总结果。
+
+### 8.6 常见困惑问答
+
+**Q1：Ray 一定要多机多卡吗？**
+
+不是。单机也可以 `ray.init()` 启动本地 Ray 集群；多机只是 Ray 的扩展能力。
+
+**Q2：为什么 `TaskRunner` 自己也是 Ray Actor？**
+
+因为训练启动/装配工作也放到 Ray 集群里执行，主进程只通过 `runner.run.remote(...)` 提交任务并 `ray.get` 等待；这样主进程很简单，配置解析、worker 创建都在 Ray 里完成。
+
+**Q3：`Role` 是模型吗？**
+
+不是。`Role` 是逻辑角色标签（枚举），用于映射表；模型在 `Worker` 里加载。
+
+**Q4：`ActorRollout` 是不是 Actor 和 Rollout 两个模型？**
+
+不是。默认 `hybrid_engine=True`，Actor 和 Rollout 共享同一个策略模型的权重；一个负责训练，一个负责生成。`role_worker_mapping` 里也没有单独的 `Role.Rollout`。
+
+**Q5：`ActorRolloutRefWorker` 和 `AsyncActorRolloutRefWorker` 区别是什么？**
+
+前者是同步/通用 Worker 类；后者继承前者，专门支持异步 rollout（`rollout.mode="async"`），对接异步 vLLM/SGLang 服务。它们不是两种 RL 算法。
+
+**Q6：为什么代码里有 `Role.Critic`，但 GRPO 不用 Critic？**
+
+`TaskRunner` 为了通用性，会把 `Role.Critic` 写进 `role_worker_mapping`；但 `RayPPOTrainer` 根据 `adv_estimator=grpo` 设置 `use_critic=False`，`init_workers()` 只创建实际需要的 worker，所以 GRPO 默认没有 Critic 更新。
+
+**Q7：为什么默认没有 `RefPolicy`？**
+
+因为 KL 的两个开关都关着：`actor.use_kl_loss=False`、`algorithm.use_kl_in_reward=False`。只有需要 KL 时，`TaskRunner` 才把 `Role.RefPolicy` 加进映射。
+
+**Q8：`use_workflow` 会改变 GRPO/PPO 算法吗？**
+
+不会。它只决定用 `AgentPPOTrainer` 还是 `AgentWorkflowPPOTrainer`，即谁负责编排 Agent 和 Env 的交互；底层的 Role、Worker、ResourcePool、GRPO/PPO 算法不变。
+
+**Q9：`role_worker_mapping` / `resource_pool_spec` / `mapping` 到底怎么区分？**
+
+- `role_worker_mapping`：角色 → Worker 类（用哪套代码）；
+- `resource_pool_spec`：资源池 → 有多少 GPU（有多少工位）；
+- `mapping`：角色 → 资源池（这个岗位去哪个工位区）。
+
+**Q10：`RayWorkerGroup` 是 GPU worker 吗？**
+
+不是。它是控制器侧的“组管理器/遥控器组”，真正执行计算的是它管理的 Ray Actor（GPU worker）。
+
+**Q11：`DataProto` 和 `Trajectory` 有什么区别？**
+
+- `Trajectory` 是 Agent 与环境交互产生的轨迹记录（消息、action、reward 等）；
+- `DataProto` 是 verl 传给 Worker 的张量 batch（`input_ids`、`response_mask`、`old_log_probs`、`advantages` 等）。
+
+**Q12：`RewardModel` 和 `reward_fn` 是一回事吗？**
+
+不是。`reward_fn` 可以是普通 Python 函数/规则（Travel 直接用环境里的 MACRO/SUM reward）；`RewardModel` 是一个需要加载权重的模型 worker，通常用于学习出来的 reward model。
+
+### 8.7 最后一张图：所有概念放回原位
+
+```text
+Ray 集群
+  │
+  └─ TaskRunner（Ray Actor，CPU）
+       │
+       └─ AgentPPOTrainer / AgentWorkflowPPOTrainer（Controller，CPU）
+            │
+            ├─ role_worker_mapping / resource_pool_spec / mapping
+            │      ↓
+            ├─ actor_rollout_wg（RayWorkerGroup，控制器侧遥控器组）
+            │      ↓
+            │   Ray GPU Actors（AsyncActorRolloutRefWorker × N）
+            │      ↓
+            │   FSDP / Megatron / vLLM 后端
+            │
+            ├─ critic_wg（只有 PPO/GAE 时）
+            │      ↓
+            │   CriticWorker × N
+            │
+            ├─ ref_policy_wg（只有 KL 时）
+            │      ↓
+            │   ActorRolloutRefWorker(role="ref") × N
+            │
+            ├─ AgentLoopManager（异步 rollout 时）
+            │      ↓
+            │   vLLM / SGLang server
+            │
+            └─ DataProto（batch 数据在 Controller 和 Worker 之间传递）
+```
+
+记住一句话：
+
+> **Ray 管“进程和资源”，verl 管“RL 流程和 Worker 抽象”，rllm/Agent-STAR 管“Travel Agent 的任务交互和 reward”。**
