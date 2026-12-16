@@ -1,0 +1,24 @@
+RL/rllm/trainer/verl/train_agent_ppo.py
+  s_3bb97be256326a::t_ad84bdfa7b4cf1 307-320,328-329,332-334,344,358-363,382-385
+  s_3bb97be256326a::t_cfb64c80090769 400-408,410,412-413,416
+  s_3bb97be256326a::t_e45f15493b7b2a 23-59,62,67-69,71-72,79-82,84
+  s_3bb97be256326a::t_94ae15205e3038 98-101,106-117,123-124,127-136,138-142,151-154,159-164,170-171
+  s_3bb97be256326a::t_1ec1df6382a972 179-190,193-194,196-199,201-203,206-208,222-223,228-229,231,239
+  s_3bb97be256326a::t_ac95594f7978bb 244-255,257-258,266-269,274-278,285-289,295-299,302-304
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.56-trip",
+  "base_commit_sha": "04678fe314336b5541dc21f2ce8e3ced23dba804",
+  "prompts": {},
+  "sessions": {
+    "s_3bb97be256326a": {
+      "agent_id": {
+        "tool": "chengxiaobang",
+        "id": "s_pf2biqjudbu9",
+        "model": "DeepSeek-V4.1-Flash"
+      },
+      "human_author": "wengla <wengla@trip.com>"
+    }
+  }
+}
