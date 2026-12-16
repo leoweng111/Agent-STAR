@@ -1,0 +1,19 @@
+notes/02-强化学习训练实现分析.md
+  s_3bb97be256326a::t_3e50e55ee7672f 119-956
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.56-trip",
+  "base_commit_sha": "1a2ad4e359695fc90c449bc6cc77bb2c8a568917",
+  "prompts": {},
+  "sessions": {
+    "s_3bb97be256326a": {
+      "agent_id": {
+        "tool": "chengxiaobang",
+        "id": "s_pf2biqjudbu9",
+        "model": "DeepSeek-V4.1-Flash"
+      },
+      "human_author": "wengla <wengla@trip.com>"
+    }
+  }
+}
