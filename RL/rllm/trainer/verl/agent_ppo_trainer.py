@@ -134,10 +134,30 @@ class AgentPPOTrainer(RayPPOTrainer):
 
     def fit_agent(self):
         """
-        The training loop of PPO. Adapted to train the underlying model of agent.
+        Agent 版训练循环（AgentPPOTrainer 的核心方法）。
+
+        注意：类名/方法名里带 PPO，但实际使用什么算法由
+        self.config.algorithm.adv_estimator 决定：
+        - Agent-STAR 的 travel 脚本默认 adv_estimator="grpo"；
+        - 因此默认是 GRPO：组内 reward 标准化得到 advantage，
+          再用 clipped policy loss 更新 actor，不使用 Critic；
+        - 只有改成 adv_estimator="gae" 时，才会走 PPO/GAE + Critic 的逻辑。
+
+        一个训练 step 的主流程：
+          1. 从 train_dataloader 取一个 prompt batch；
+          2. 给每个 prompt 生成 uid，并按 rollout.n 展开成多条待采样行；
+          3. init_envs_and_agents()：为每行创建 env/agent；
+          4. generate_agent_trajectory()：跑 ReAct rollout，得到轨迹并转成 DataProto；
+          5. 可选：DAPO rejection sampling、stepwise advantage；
+          6. 重算 old_log_probs；可选计算 ref_log_probs；
+          7. token_level_rewards = token_level_scores；
+          8. compute_advantage()：默认走 GRPO 组内 advantage；
+          9. actor_rollout_wg.update_actor()：更新策略参数；
+         10. 可选验证、保存 checkpoint、打日志。
         """
         from verl.utils.tracking import Tracking
 
+        # logger 负责把 metrics 写到 console / swanlab / wandb 等后端。
         logger = Tracking(
             project_name=self.config.trainer.project_name,
             experiment_name=self.config.trainer.experiment_name,
@@ -145,11 +165,16 @@ class AgentPPOTrainer(RayPPOTrainer):
             config=OmegaConf.to_container(self.config, resolve=True),
         )
 
+        # global_steps 记录“已经完成了多少个训练 step”，用于日志、验证频率、
+        # 保存频率和 curriculum reward（PLANNER_R1 会读 current_training_step）。
         self.global_steps = 0
 
+        # 如果配置了 resume checkpoint，这里会把模型/优化器/step 状态恢复回来。
         # load checkpoint before doing anything
         self._load_checkpoint()
 
+        # 训练开始前先跑一次验证集（默认 val_before_train=True）。
+        # 如果 val_only=True，只做验证就返回，不进入训练循环。
         # perform validation before training
         import time
 
@@ -161,32 +186,77 @@ class AgentPPOTrainer(RayPPOTrainer):
             if self.config.trainer.get("val_only", False):
                 return
         print(f"Time taken to validate agent: {time.time() - start_time}")
+        # 从 step 1 开始计数（step 0 是初始验证）。
         # we start from step 1
         self.global_steps += 1
 
+        # 外层循环：遍历整个训练集 total_epochs 次（脚本默认 5）。
         for epoch in range(self.config.trainer.total_epochs):
             pprint(f"epoch {epoch}, step {self.global_steps} started")
+
+            # 内层循环：train_dataloader 每次给一个 batch 的 prompt 数据。
             for batch_dict in self.train_dataloader:
+                # DataProto 是 verl 的统一数据容器：
+                # batch.batch 放张量（tensor），batch.non_tensor_batch 放非张量（如 extra_info）；
+                # 这里先把 dataloader 的 dict 转成 DataProto。
                 batch: DataProto = DataProto.from_single_dict(batch_dict)
+
+                # 给每个原始 prompt 生成一个唯一 uid。
+                # 这个 uid 是 GRPO 分组的关键：同一个 prompt 采出的多条轨迹共享同一个 uid，
+                # compute_grpo_outcome_advantage() 会按 uid 把同一组轨迹放在一起做均值/标准差。
                 batch.non_tensor_batch["uid"] = np.array([str(uuid.uuid4()) for _ in range(len(batch.batch))], dtype=object)
+
+                # ARPO 是另一种 rollout 策略：它不提前把 batch repeat 成 G 份，
+                # 而是让 execution engine 在采样时按熵分支，生成多条轨迹后再扩展 batch。
                 import os
+
                 arpo_enabled = os.getenv("ARPO", "").strip().lower() == "true"
                 if not arpo_enabled:
+                    # 默认 GRPO 路径：把每个 prompt 复制 rollout.n 份（默认 8 份）。
+                    # 例如 batch_size=32，repeat 后变成 32*8=256 行；
+                    # interleave=True 让同一 prompt 的 8 行在 batch 里相邻，
+                    # 且 non_tensor_batch["uid"] 也会跟着复制，保证同组共享 uid。
                     # GRPO：按 n = rollout.n 展开 batch 成 B * n
                     batch = batch.repeat(
                         repeat_times=self.config.actor_rollout_ref.rollout.n,
                         interleave=True,
                     )
 
+                # metrics 收集本 step 的指标；timing_raw 收集各阶段耗时。
                 metrics = {}
                 timing_raw = {}
 
+                # dataloader 里的 input_ids / attention_mask / position_ids 是给普通文本训练用的；
+                # Agent 训练要重新和 env 交互生成轨迹，所以先删掉，避免后面 union 时形状冲突。
                 batch.pop(batch_keys=["input_ids", "attention_mask", "position_ids"])
 
                 with marked_timer("step", timing_raw):
+                    # ------------------------------------------------------------
+                    # 阶段 1：为 batch 里每一行创建一套 env + agent。
+                    # 默认 batch 已经被 repeat 成 256 行，所以这里会创建 256 个
+                    # TravelToolEnvironment 和 TravelAgentFormat。
+                    # current_training_step 传给 env，供 PLANNER_R1 课程奖励使用。
+                    # ------------------------------------------------------------
                     self.init_envs_and_agents(batch, current_training_step=self.global_steps)
 
+                    # ------------------------------------------------------------
+                    # 阶段 2：生成轨迹，并把轨迹转成 DataProto。
+                    #
+                    # 默认（stepwise_advantage.enable=False）走 else 分支：
+                    #   generate_agent_trajectory()
+                    #     -> AsyncAgentExecutionEngine.trajectory_generator()
+                    #       -> 每条样本跑多轮 ReAct（模型调用 + 工具调用）
+                    #     -> _transform_agent_trajectories()
+                    #       -> token_level_scores / response_mask / input_ids ...
+                    #
+                    # 返回的 final_gen_batch_output 是“生成数据”的 DataProto，
+                    # 之后通过 batch.union(...) 和原始 prompt 的 uid/extra_info 合并。
+                    # ------------------------------------------------------------
                     if self.config.rllm.stepwise_advantage.enable:
+                        # 可选的 step-level advantage 路径（当前 travel 脚本默认关闭）。
+                        # generate_agent_steps 会把每个中间 step 也当成一条训练样本返回；
+                        # meta_info["repeat_counts"] 记录每个 prompt 实际产生了多少 step 行，
+                        # 下面用 sample_level_repeat 把原始 batch 扩展到同样行数，才能 union。
                         final_gen_batch_output = self.generate_agent_steps(timing_raw=timing_raw, meta_info=batch.meta_info, uids=batch.non_tensor_batch["uid"])
                         repeat_counts = final_gen_batch_output.meta_info["repeat_counts"]
                         # need to repeat to make shape match
@@ -196,8 +266,13 @@ class AgentPPOTrainer(RayPPOTrainer):
                         batch = batch.union(final_gen_batch_output)
                         batch = self._pad_dataproto_to_world_size(batch=batch)
                     else:
+                        # 默认轨迹级路径：每个 prompt 采 8 条完整轨迹，每条轨迹一个终局 reward。
                         print(f"Hitting generate agent trajectory")
                         final_gen_batch_output, generate_metrics = self.generate_agent_trajectory(timing_raw=timing_raw, meta_info=batch.meta_info)
+                        # ARPO 路径（当前默认关闭）：
+                        # ARPO 的 execution engine 会针对一个 env 返回多条分支轨迹，
+                        # 最大条数是 rollout.n（默认 8）。原始 batch 只有 32 行，
+                        # 需要按每个 prompt 8 条扩展到 256 行，才能和生成结果按行对齐。
                         # ARPO: gen_batch 的 batch_size = B * rollout.n，需要把原始 batch 也扩展到相同大小
                         if arpo_enabled:
                             max_rollouts = self.config.actor_rollout_ref.rollout.n
@@ -206,18 +281,38 @@ class AgentPPOTrainer(RayPPOTrainer):
                         batch = batch.union(final_gen_batch_output)
                         metrics.update(generate_metrics)
 
+                    # ------------------------------------------------------------
+                    # 阶段 3：可选计算 Critic 的 value。
+                    # - PPO/GAE：use_critic=True，需要 Critic 估计 V(s)，后面算 GAE；
+                    # - GRPO：adv_estimator=grpo 时 RayPPOTrainer 会把 use_critic=False，
+                    #   所以这一步默认跳过，不占 Critic 计算。
+                    # ------------------------------------------------------------
                     # compute values
                     if self.use_critic:
                         with marked_timer("values", timing_raw):
                             values = self.critic_wg.compute_values(batch)
                             batch = batch.union(values)
 
+                    # ------------------------------------------------------------
+                    # 阶段 4：计算/获取 reward，并做可选的 DAPO rejection sampling。
+                    #
+                    # 一个重要区分：
+                    # - Travel 环境的终局 reward 已经在 rollout 阶段写进 batch.batch["token_level_scores"]；
+                    #   它的 shape 是 [B, T]，只有每条轨迹最后一个 token 有 reward，其余为 0。
+                    # - 这一段的 rejection sampling 只是按 uid 检查“这一组是否全对/全错”，
+                    #   不是重新给 token 打 reward。
+                    # ------------------------------------------------------------
                     with marked_timer("adv", timing_raw):
+                        # 如果配置了独立的 RewardModel（Role.RewardModel），
+                        # 这里让 reward model worker 给 batch 打分并 union 到 batch。
+                        # Travel 默认 use_rm=False，直接用环境 reward_fn，不走这里。
                         # compute scores using reward model and/or reward function
                         if self.use_rm:
                             reward_tensor = self.rm_wg.compute_rm_score(batch)
                             batch = batch.union(reward_tensor)
 
+                        # 如果 batch 里已经有 token_level_scores，说明环境 rollout 时已经填好了，
+                        # 直接取出来；否则才用 verl 的 reward_fn 兜底计算。
                         # reward tensor for env-based trajectory data can be obtained by processing the trajectories
                         if "token_level_scores" not in batch.batch:
                             reward_tensor = self.reward_fn(batch)
@@ -227,28 +322,43 @@ class AgentPPOTrainer(RayPPOTrainer):
 
                         # Rejection sampling based on rewards
                         # Group rewards by uid
+                        # 1) 按 uid 分组：同一 prompt 的 rollout.n 条轨迹共享同一个 uid。
+                        # 2) 对每条轨迹，把 token 维的 token_level_scores 求和，得到轨迹标量 reward。
+                        # 3) 判断每组是否“全失败”或“全成功”：
+                        #    - 全失败组：组内所有 reward <= 0，组内 advantage 全 0，没有学习信号；
+                        #    - 全成功组：组内所有 reward >= maximum_reward，组内 advantage 也全 0；
+                        #    - 只保留部分成功、部分失败的组。
+                        # 注意：即使 rejection_sample.enable=False，这里也会统计 solve_none/solve_all/
+                        # solve_partial 指标用于观察，只是不会真的删除样本。
                         uids = batch.non_tensor_batch["uid"]
                         unique_uids = np.unique(uids)
                         valid_mask = torch.ones(len(uids), dtype=torch.bool)
                         solve_none = 0
                         solve_all = 0
-                        
+
+                        # 根据 reward 类型设置“满分”阈值，用来判断全成功组。
+                        # 默认 1.0（SUCCESS/其他）；SUM 满分 5；MACRO 满分 3。
+                        # 注意：PLANNER_R1 没有单独处理，仍按 1.0；当前 DAPO 脚本用 MACRO，不受影响。
                         # Adjust the maximum reward based on the reward type
-                        maximum_reward = 1.0 
+                        maximum_reward = 1.0
                         if os.getenv("REWARD_TYPE", "") == "SUM":
-                            maximum_reward = 5.0 
-                        elif os.getenv("REWARD_TYPE", "") == "MACRO": 
-                            maximum_reward = 3.0  
+                            maximum_reward = 5.0
+                        elif os.getenv("REWARD_TYPE", "") == "MACRO":
+                            maximum_reward = 3.0
 
                         for uid in unique_uids:
+                            # uid_mask 选出同一 prompt 的所有 rollout 行；
+                            # reward_tensor shape 是 [B, T]，sum(-1) 后得到 [group_size] 的轨迹标量。
                             uid_mask = uids == uid
                             uid_rewards = reward_tensor[uid_mask].sum(-1)  # Sum rewards for each sequence
 
                             # Check if all rewards are <= 0 or all are 1 >= for this uid
                             if (uid_rewards <= 0).all():
+                                # 这一组全失败：没有正样本/负样本对比，组内 advantage 会是 0。
                                 valid_mask[uid_mask] = False
                                 solve_none += 1
                             elif (uid_rewards >= maximum_reward).all():
+                                # 这一组全成功：组内 reward 全相同，组内 advantage 也会是 0。
                                 valid_mask[uid_mask] = False
                                 solve_all += 1
 
@@ -257,7 +367,11 @@ class AgentPPOTrainer(RayPPOTrainer):
                         metrics["batch/solve_all"] = solve_all
                         metrics["batch/solve_partial"] = len(unique_uids) - solve_none - solve_all
 
+                        # 只有 DAPO 脚本打开 rllm.rejection_sample.enable=True 才真正过滤。
+                        # 默认 Agent-STAR 脚本 enable=False，所以下面的过滤块不执行，只保留上面的统计指标。
                         if self.config.rllm.rejection_sample.enable:
+                            # 下面先记录过滤前的完整分数统计（mean/max/min），方便观察当前 batch 难度。
+                            # stepwise 模式下 fraction 的 score 存在不同的位置，这里分情况取。
                             # log the actual complete training rewards before rejection sampling
                             token_level_rewards = None  # for metrics calculation
                             if self.config.rllm.stepwise_advantage.enable:
@@ -275,14 +389,22 @@ class AgentPPOTrainer(RayPPOTrainer):
                             metrics["critic/full-score/max"] = torch.max(full_sequence_score).detach().item()
                             metrics["critic/full-score/min"] = torch.min(full_sequence_score).detach().item()
 
+                            # 如果整批都被判定为“全对/全错”，没有任何有效组，就跳过这个 batch，
+                            # 直接 continue 去 dataloader 取下一个 batch（本 step 不更新参数）。
                             # If no valid samples remain, skip this batch and get a new one
                             if not valid_mask.any():
                                 continue
 
+                            # 只保留 valid_mask=True 的行。
+                            # valid_mask 长度是 batch 行数，True 表示该行所属 uid 组是“部分成功/部分失败”。
                             # Filter batch to keep only valid samples
                             batch = batch[valid_mask]
 
                             if self.config.rllm.stepwise_advantage.enable and self.config.rllm.stepwise_advantage.mode == "broadcast":
+                                # stepwise_advantage=enable 且 mode="broadcast" 时的特殊处理：
+                                # 每个 prompt 有多个 step 行，需要保证：
+                                #   1) 每个 uid 的 last step（终局）和中间 step 都能对上；
+                                #   2) 行数是 world_size 的整数倍，才能平均分给每个 DP rank。
                                 # batch now only contains steps with valid uids
                                 # filter out padding steps
                                 is_pad_step = batch.non_tensor_batch["is_pad_step"]
@@ -297,6 +419,8 @@ class AgentPPOTrainer(RayPPOTrainer):
                                 last_step_batch = batch.select_idxs(valid_last_step_indices)  # This batch only has valid last steps
                                 non_last_step_batch = batch.select_idxs(not_last_step_indices)
 
+                                # 把 last step 的数量向下取整到 world_size 的倍数，多余的行丢掉，
+                                # 保证每个 DP rank 拿到的行数一致。
                                 # filter last_step_batch to make sure its multiple of world size
                                 num_trainer_replicas = self.actor_rollout_wg.world_size
                                 max_batch_size = (
@@ -304,6 +428,7 @@ class AgentPPOTrainer(RayPPOTrainer):
                                     // num_trainer_replicas
                                 ) * num_trainer_replicas
                                 if not max_batch_size:
+                                    # 如果连一个完整组都凑不齐，只能跳过当前 batch。
                                     # give up, you got everything either all wrong or right.
                                     continue
 
@@ -311,20 +436,27 @@ class AgentPPOTrainer(RayPPOTrainer):
                                 size_mask[:max_batch_size] = True
                                 last_step_batch = last_step_batch[size_mask]  # filtered last steps
 
+                                # 中间 step 只保留那些其 idx 仍然存在于 last_step_batch 里的，
+                                # 避免某条轨迹的 last step 被丢掉后，中间 step 却还留着。
                                 # now we go through all the non_last_step_batch and keep everything that has same idxs that exists in the filtered last steps
                                 valid_last_step_idxs = last_step_batch.non_tensor_batch["idxs"]
                                 non_last_step_idxs = non_last_step_batch.non_tensor_batch["idxs"]
                                 non_last_step_mask = np.isin(non_last_step_idxs, valid_last_step_idxs)
                                 non_last_step_batch = non_last_step_batch[non_last_step_mask]
 
+                                # 把 last step 和中间 step 重新拼起来，并 pad 到 world_size 的倍数。
                                 # concatenate then pad
                                 batch = DataProto.concat([last_step_batch, non_last_step_batch])
                                 batch = self._pad_dataproto_to_world_size(batch)
                             else:
+                                # 普通的轨迹级路径：过滤后行数可能不是 world_size 的整数倍。
+                                # RayWorkerGroup 的数据并行分发要求 batch 能被 DP world_size 整除，
+                                # 所以向下取整到 world_size 的倍数，扔掉多出来的尾部行。
                                 # Round down to the nearest multiple of world size
                                 num_trainer_replicas = self.actor_rollout_wg.world_size
                                 max_batch_size = (batch.batch["input_ids"].shape[0] // num_trainer_replicas) * num_trainer_replicas
                                 if not max_batch_size:
+                                    # 过滤后一行都不剩，跳过当前 batch。
                                     # give up, you got everything either all wrong or right.
                                     continue
 
@@ -332,18 +464,36 @@ class AgentPPOTrainer(RayPPOTrainer):
                                 size_mask[:max_batch_size] = True
                                 batch = batch[size_mask]
 
+                        # ------------------------------------------------------------
+                        # 阶段 5：重算 old_log_probs（以及可选的 ref_log_probs）。
+                        #
+                        # 为什么叫“recompute”？
+                        # 因为 rollout 的 token 可能是 vLLM 异步引擎生成的，它使用的权重版本/
+                        # 数值路径和当前训练 actor 不完全一致；在更新 actor 之前，需要先让
+                        # 当前 actor 对这批 response 做一次 forward，得到每个 token 的
+                        # log π_old(a_t | s_t)。后面算 PPO/GRPO 的 ratio 时要用它做分母。
+                        # ------------------------------------------------------------
                         # recompute old_log_probs
                         with marked_timer("old_log_prob", timing_raw, color="blue"):
+                            # actor_rollout_wg 是 RayWorkerGroup，这里的一次调用会分发到
+                            # 所有 GPU worker 上执行 compute_log_prob（FSDP/Megatron 前向）。
                             old_log_prob = self.actor_rollout_wg.compute_log_prob(batch)
                             entropys = old_log_prob.batch["entropys"]
                             response_masks = batch.batch["response_mask"]
                             loss_agg_mode = self.config.actor_rollout_ref.actor.loss_agg_mode
+
+                            # 顺便统计策略熵（只用于日志观察，entropy_coeff=0 时不会进入 loss）。
                             entropy_agg = agg_loss(loss_mat=entropys, loss_mask=response_masks, loss_agg_mode=loss_agg_mode)
                             old_log_prob_metrics = {"actor/entropy": entropy_agg.detach().item()}
                             metrics.update(old_log_prob_metrics)
+
+                            # old_log_prob.batch 里有 "old_log_probs" 和 "entropys"；
+                            # entropys 已经算完指标了，pop 掉，只把 old_log_probs union 进 batch。
                             old_log_prob.batch.pop("entropys")
                             batch = batch.union(old_log_prob)
 
+                            # 如果 rollout 引擎返回了 rollout_log_probs，可以比较它和当前 actor
+                            # 重算出的 old_log_probs 的差异，用于观察异步 rollout 的 off-policy 程度。
                             if "rollout_log_probs" in batch.batch.keys():
                                 # TODO: we may want to add diff of probs too.
                                 rollout_old_log_probs = batch.batch["rollout_log_probs"]
@@ -368,6 +518,10 @@ class AgentPPOTrainer(RayPPOTrainer):
                                     }
                                 )
 
+                        # 如果启用了参考策略（比如 actor.use_kl_loss=True 或 use_kl_in_reward=True），
+                        # 让 ref_policy_wg 对同样的 response 算 ref_log_probs，供 KL 使用。
+                        # 默认 Agent-STAR 配置 use_kl_loss=False、use_kl_in_reward=False，
+                        # 所以 use_reference_policy=False，这里跳过。
                         if self.use_reference_policy:
                             # compute reference log_prob
                             with marked_timer("ref", timing_raw):
@@ -376,6 +530,8 @@ class AgentPPOTrainer(RayPPOTrainer):
 
                         # compute rewards with KL penalty if needed
 
+                        # 注意：把 KL penalty 直接加到 reward 上的逻辑在当前 GRPO 路径被注释掉了；
+                        # 如果启用 KL，实际是在 dp_actor.py 的 policy loss 里加 KL loss。
                         # Note: This kl penalty applied directly over the rewards is disabled for GRPO. The kl penalty is applied at dp_actor.py
                         # where it is subtracted directly from the policy loss
 
@@ -387,8 +543,16 @@ class AgentPPOTrainer(RayPPOTrainer):
                         # else:
                         #     batch.batch['token_level_rewards'] = batch.batch['token_level_scores']
 
+                        # 没有额外 KL reward 的情况下，reward 就是环境给出的终局分。
+                        # token_level_rewards 和 token_level_scores 形状相同 [B, T]，
+                        # 默认只有最后一个 response token 上有标量 reward。
                         batch.batch["token_level_rewards"] = batch.batch["token_level_scores"]
 
+                        # stepwise_advantage 可选分支（当前所有 travel 脚本 enable=False）：
+                        # - per_step：每个中间 step 用 Monte Carlo return（mc_returns）当 reward，
+                        #   并把 uid 换成 step_ids，让每个 step 自己成组；
+                        # - broadcast：先把最后一步单独拿出来算 advantage，再广播回所有中间 step；
+                        #   所以这里先把 batch 拆成 last_step 和 other_step_batch。
                         if self.config.rllm.stepwise_advantage.enable:
                             if self.config.rllm.stepwise_advantage.mode == "per_step":
                                 batch.batch["token_level_rewards"] = batch.batch["mc_returns"]
@@ -407,6 +571,22 @@ class AgentPPOTrainer(RayPPOTrainer):
                             else:
                                 raise ValueError(f"Stepwise advantage mode {self.config.rllm.stepwise_advantage.mode} not supported")
 
+                        # ------------------------------------------------------------
+                        # 阶段 6：计算 advantage。
+                        #
+                        # 这一步在 driver/controller 进程（也就是 TaskRunner 所在的 CPU 进程）执行，
+                        # 不需要 GPU；它只操作 batch 里的张量和 uid。
+                        #
+                        # 默认 algorithm.adv_estimator="grpo"：
+                        #   compute_advantage -> compute_grpo_outcome_advantage()
+                        #   1) scores = token_level_rewards.sum(dim=-1)  # 每条轨迹一个标量
+                        #   2) 按 uid 分组，求组内均值/标准差
+                        #   3) A_hat = (r - mean) / (std + eps)
+                        #   4) A_{i,g,t} = A_hat * response_mask  # 广播到该轨迹每个 assistant token
+                        #
+                        # 如果配置 adv_estimator="gae"，才会走 PPO 的 GAE 分支，
+                        # 那时才需要前面 Critic 算出的 values。
+                        # ------------------------------------------------------------
                         # compute advantages, executed on the driver process
                         batch = compute_advantage(
                             batch,
@@ -418,6 +598,8 @@ class AgentPPOTrainer(RayPPOTrainer):
                             config=self.config.algorithm,
                         )
 
+                        # stepwise_advantage=enable 且 mode="broadcast" 时，把最后一步算出的 advantage
+                        # 广播回中间 step，并把两部分重新拼成一个 batch。默认不启用。
                         if self.config.rllm.stepwise_advantage.enable and self.config.rllm.stepwise_advantage.mode == "broadcast":
                             # remove the padded last steps
                             # Merging the separated out steps using the advantage from last steps
@@ -425,19 +607,33 @@ class AgentPPOTrainer(RayPPOTrainer):
                             # batch = batch.merge(other_step_batch)
                             batch = DataProto.concat([batch, other_step_batch])
 
+                    # mask_truncated_samples 默认 False；如果打开，会把最后 attention_mask=1
+                    # （即 response 被截断/没有正常结束）的样本从 batch 里删掉。
                     if self.config.rllm.mask_truncated_samples:
                         mask = batch.batch["attention_mask"][:, -1] == 1
                         batch = batch[~mask]
 
+                    # 把 batch 行数 pad 到 DP world_size 的整数倍，保证每个 GPU worker
+                    # 能分到同样多的样本；pad 出来的样本通常用全 0 mask 屏蔽掉。
                     batch = self._pad_dataproto_to_world_size(batch=batch)
+
+                    # 把 token 数尽量均衡地分配到各个 DP rank，避免某些 GPU 分到很长的序列
+                    # 导致负载不均衡。注意：这个操作会打乱 batch 内部顺序；
+                    # 所以必须在 compute_advantage（依赖 uid 分组）之后才做。
                     # balance the number of valid tokens on each dp rank.
                     # Note that this breaks the order of data inside the batch.
                     # Please take care when you implement group based adv computation such as GRPO and rloo
                     self._balance_batch(batch, metrics=metrics)
 
+                    # 统计全局有效 token 数，后面 update_actor 里用来计算 MFU 等吞吐指标。
                     # compute global_valid tokens
                     batch.meta_info["global_token_num"] = torch.sum(batch.batch["attention_mask"], dim=-1).tolist()
 
+                    # ------------------------------------------------------------
+                    # 阶段 7：更新 Critic（仅 PPO/GAE 需要；GRPO 默认跳过）。
+                    # critic_wg 只有在 RayPPOTrainer.__init__ 里 use_critic=True 时
+                    # 才会在 init_workers() 中创建。
+                    # ------------------------------------------------------------
                     # update critic
                     if self.use_critic:
                         with marked_timer("update_critic", timing_raw):
@@ -445,6 +641,23 @@ class AgentPPOTrainer(RayPPOTrainer):
                         critic_output_metrics = reduce_metrics(critic_output.meta_info["metrics"])
                         metrics.update(critic_output_metrics)
 
+                    # ------------------------------------------------------------
+                    # 阶段 8：更新 Actor（真正的策略更新）。
+                    #
+                    # critic_warmup 是 PPO 里的“先热身 Critic、暂缓更新 Actor”的步数；
+                    # Agent-STAR 脚本默认 trainer.critic_warmup=0，所以从 step 1 开始
+                    # 每个 step 都会更新 Actor。
+                    #
+                    # actor_rollout_wg.update_actor(batch) 是 RayWorkerGroup 的远程调用：
+                    #   RayWorkerGroup -> 各个 GPU 上的 ActorRolloutRefWorker.update_actor()
+                    #   -> dp_actor.py / megatron_actor.py 的 update_policy()
+                    #   -> compute_policy_loss() -> backward() -> optimizer.step()
+                    # 默认 GRPO 下：
+                    #   - advantage 来自 compute_grpo_outcome_advantage()
+                    #   - loss 是 clipped policy loss
+                    #   - use_kl_loss=False，所以不加 KL loss
+                    #   - entropy_coeff=0，所以不加 entropy bonus
+                    # ------------------------------------------------------------
                     # implement critic warmup
                     if self.config.trainer.critic_warmup <= self.global_steps:
                         # update actor
@@ -453,6 +666,11 @@ class AgentPPOTrainer(RayPPOTrainer):
                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
                         metrics.update(actor_output_metrics)
 
+                    # ------------------------------------------------------------
+                    # 阶段 9：按频率做验证和保存 checkpoint。
+                    # 脚本默认 test_freq=10（每 10 step 验证一次）、
+                    # save_freq=20（每 20 step 保存一次）。
+                    # ------------------------------------------------------------
                     # validate
                     if self.val_reward_fn is not None and self.config.trainer.test_freq > 0 and self.global_steps % self.config.trainer.test_freq == 0:
                         with marked_timer("testing", timing_raw):
@@ -463,6 +681,9 @@ class AgentPPOTrainer(RayPPOTrainer):
                         with marked_timer("save_checkpoint", timing_raw):
                             self._save_checkpoint()
 
+                # ------------------------------------------------------------
+                # 阶段 10：收尾——汇总指标、写日志、step++、判断是否结束。
+                # ------------------------------------------------------------
                 # collect metrics
                 metrics.update(compute_data_metrics(batch=batch, use_critic=self.use_critic))
                 metrics.update(compute_timing_metrics(batch=batch, timing_raw=timing_raw))
@@ -470,8 +691,11 @@ class AgentPPOTrainer(RayPPOTrainer):
                 # TODO: make a canonical logger that supports various backend
                 logger.log(data=metrics, step=self.global_steps)
 
+                # 当前 step 完成，步数 +1；下一次验证/保存/curriculum 都会用新的步数。
                 self.global_steps += 1
 
+                # total_training_steps 由 Trainer 根据 total_epochs 和 dataloader 长度算出来；
+                # 达到总步数后做最终验证并退出 fit_agent()。
                 if self.global_steps >= self.total_training_steps:
                     # perform validation after training
                     if self.val_reward_fn is not None:
