@@ -1,0 +1,21 @@
+notes/03-verl框架与并行组件说明.md
+  s_3bb97be256326a::t_c9ca78a1dd9b74 205
+  s_3bb97be256326a::t_5fae5aae14fccf 315
+  s_3bb97be256326a::t_e494753cbfe052 1-204,206-314,316-767
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.56-trip",
+  "base_commit_sha": "da96fba68ca97df38918ba082b4f7bfd7a74dd68",
+  "prompts": {},
+  "sessions": {
+    "s_3bb97be256326a": {
+      "agent_id": {
+        "tool": "chengxiaobang",
+        "id": "s_pf2biqjudbu9",
+        "model": "DeepSeek-V4.1-Flash"
+      },
+      "human_author": "wengla <wengla@trip.com>"
+    }
+  }
+}
