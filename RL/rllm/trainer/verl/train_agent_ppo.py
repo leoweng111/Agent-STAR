@@ -41,6 +41,9 @@ from verl.utils.device import is_cuda_available
 #    - 对 Agent-STAR 来说：一个 TaskRunner.remote() 对应“一次训练任务”，
 #      不是 10 个任务；它训练时申请多少 GPU 由 config 里的
 #      trainer.n_gpus_per_node / trainer.nnodes（最终变成 resource_pool_spec）决定。
+#    - 默认配置是“本地 Ray 集群 + 单个 TaskRunner.run”：ray.init() 不传 address，
+#      脚本设置 nnodes=1、n_gpus_per_node=8；一次训练任务内部用 8 个 GPU worker
+#      协作训练，不是创建多个 TaskRunner 并行跑多个训练任务。
 #      想并行跑 10 个单卡训练任务，需要创建 10 个 TaskRunner Actor（或 10 个
 #      AgentTrainer/进程），并且每个 config 只申请 1 张 GPU。
 #      在同一个 TaskRunner Actor 上连续调用 10 次 run.remote(...) 默认是串行的，
