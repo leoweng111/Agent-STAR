@@ -1,0 +1,27 @@
+RL/rllm/trainer/verl/agent_ppo_trainer.py
+  s_3bb97be256326a::t_f69ecb6721c065 66-84,87,91-93,97-99,103-106,108,110,113,116-119,130-152,154-155,158-159,164,167-179,182-183,185,187,195,197,205-209
+notes/02-强化学习训练实现分析.md
+  s_3bb97be256326a::t_f035cad6f1d05a 461-525,527-536
+  s_3bb97be256326a::t_c34b23d210c687 425
+  s_3bb97be256326a::t_70b4580a3da586 601
+  s_3bb97be256326a::t_484683ae47064e 639-740
+  s_3bb97be256326a::t_0459161b0b67c9 526
+  s_3bb97be256326a::t_67fab05f961de5 597-598
+  s_3bb97be256326a::t_22fe0f4b41b7a5 539
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.56-trip",
+  "base_commit_sha": "27a04ec73e0d9626eb40c5780aef78bf8070ce5b",
+  "prompts": {},
+  "sessions": {
+    "s_3bb97be256326a": {
+      "agent_id": {
+        "tool": "chengxiaobang",
+        "id": "s_pf2biqjudbu9",
+        "model": "DeepSeek-V4.1-Flash"
+      },
+      "human_author": "wengla <wengla@trip.com>"
+    }
+  }
+}
