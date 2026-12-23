@@ -1,0 +1,21 @@
+RL/rllm/trainer/verl/agent_ppo_trainer.py
+  s_3bb97be256326a::t_b1c7c12e4bbe79 230-236
+  s_3bb97be256326a::t_babb43ffcfc264 248-276,285-293
+  s_3bb97be256326a::t_caa349e347717a 410-425
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.56-trip",
+  "base_commit_sha": "f428e2258ca5f6cb5dffa5c4074c689f18020382",
+  "prompts": {},
+  "sessions": {
+    "s_3bb97be256326a": {
+      "agent_id": {
+        "tool": "chengxiaobang",
+        "id": "s_pf2biqjudbu9",
+        "model": "DeepSeek-V4.1-Flash"
+      },
+      "human_author": "wengla <wengla@trip.com>"
+    }
+  }
+}
