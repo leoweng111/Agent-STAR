@@ -227,8 +227,13 @@ class AgentPPOTrainer(RayPPOTrainer):
                   默认 N = 28*1024 = 28672（文档里的 seq_len）。
         L_prompt: `data.max_prompt_length`，prompt 的 padded Token 长度；
                   默认 2048。
-        L_in    : dataloader 给到的原始 input_ids 长度（具体由 verl collate 决定），
-                  它只用于普通文本训练，Agent 训练里会被 pop 掉。
+        L_in    : 初始 `batch_dict["input_ids"]` 的最后一维长度。对 Agent-STAR 来说，
+                  `RLHFDataset` 会把样本里的 `prompt` 字段（`apply_verl_postprocessing`
+                  写入的占位 prompt）用 tokenizer 编码并 left-pad / truncate 到
+                  `data.max_prompt_length`，所以默认 `L_in = L_prompt = 2048`。
+                  注意：它不是真正的 Travel query 文本（query 在 `extra_info` 里，
+                  后面由 Agent 自己转成 user 消息）；这个 `input_ids` 只用于通过
+                  verl 通用 dataloader，随后在 fit_agent 里会被 pop 掉。
         S       : stepwise_advantage 模式下，所有轨迹的 step 行数总和（默认不启用）。
         U       : unique uid 的数量，即一个 batch 实际有多少个不同的 Prompt（默认 M）。
         uid     : 每个 Prompt 的唯一 id；同一个 Prompt 的 G 条轨迹共享同一个 uid。
@@ -240,17 +245,35 @@ class AgentPPOTrainer(RayPPOTrainer):
         二、主要数据对象的格式/形状示例
         ====================================================================
         1) `batch_dict`（train_dataloader 每次 yield 出来的一个 dict）：
-           - 是 dataloader 按 parquet/列 collate 后的 batch，值为张量或数组；
-           - 行数维度是 M（32 个 Prompt）；
-           - `DataProto.from_single_dict(batch_dict)` 后：
-             * `batch.batch`：dict[str, Tensor]，例如
-               `input_ids`: [M, L_in]
-               `attention_mask`: [M, L_in]
-               `position_ids`: [M, L_in]
-               （具体 key 以 verl 的 collate 为准；后面会被 pop 掉）
-             * `batch.non_tensor_batch`：dict[str, np.ndarray]，例如
-               `extra_info`: np.ndarray，shape [M]，元素是每个样本的原始 dict；
-               单个 `extra_info[i]` 示例（来自训练 JSONL）：
+           - 数据源：训练脚本 `TRAIN_DATA=RL/rllm/data/travel_1107_1K_E4M3H3_1212.jsonl`；
+             `prepare_dataset()` 把它注册成：
+               RL/rllm/data/datasets/travel_1107_1K_E4M3H3_1212/train_verl.parquet
+             再由 `AgentTrainer` 写入 `config.data.train_files`；`verl` 的
+             `RayPPOTrainer._create_dataloader()` 创建 `RLHFDataset` 和
+             `StatefulDataLoader`，每次 yield 出一个 `batch_dict`；
+           - 所以 `batch_dict` 不是 fit_agent 现场从 JSONL 读的，而是 train_dataloader
+             按 batch_size（默认 `gen_batch_size=32`，由 train_batch_size × multiplier）
+             采样/打乱后 collate 出来的 M 条 Prompt（默认 M=32）；
+           - `collate_fn`（`verl/utils/dataset/rl_dataset.py`）规则：
+             torch.Tensor 字段 stack 成 `[M, ...]`；非张量字段转成
+             `np.ndarray(dtype=object)`，shape [M]。
+           - 默认 batch_dict 里的字段：
+             * `input_ids`: torch.Tensor [M, L_in]（L_in = max_prompt_length = 2048；
+               是占位 prompt 的 token，不是实际 query）
+             * `attention_mask`: torch.Tensor [M, L_in]
+             * `position_ids`: torch.Tensor [M, L_in]
+             * `extra_info`: np.ndarray [M]，元素是原始任务 dict（query/org/dest/...）
+             * `prompt` / `reward_model` / `index` 等：非张量字段，np.ndarray [M]
+               （具体字段以 `RLHFDataset.__getitem__` 返回为准）
+           - `DataProto.from_single_dict(batch_dict)` 会按类型拆分：
+             * `batch.batch`：dict[str, Tensor]（TensorDict），装所有 Tensor 字段，
+               如上述 `input_ids` [M, L_in]、`attention_mask` [M, L_in]、
+               `position_ids` [M, L_in]；
+             * `batch.non_tensor_batch`：dict[str, np.ndarray]，装非张量字段，
+               如 `extra_info` [M]；
+             * 此时 `batch` 整体代表“本轮 dataloader 采到的 M 条 Prompt”；
+               之后 repeat 后行数变成 B=M*G。
+             * 单个 `extra_info[i]` 示例（来自训练 JSONL）：
                {
                  "query": "Could you create a 5-day travel itinerary ...",
                  "org": "Mosinee", "dest": "Minnesota",
@@ -259,6 +282,15 @@ class AgentPPOTrainer(RayPPOTrainer):
                  "local_constraint": {"house rule": null, ...},
                  "budget": 4100, "level": "easy", "id": "easy_ma7tqj"
                }
+           - `batch.batch` 的作用：
+             1. 初始：装 dataloader 预处理出来的占位 prompt token 张量；
+             2. `batch.pop(...)` 后：这些占位字段被删掉，等待 `generate_agent_trajectory`
+                的真实轨迹把新张量 `union` 进来；`non_tensor_batch` 里的 `uid` /
+                `extra_info` 保留下来，用来对齐样本；
+             3. 最终：装 `input_ids` [B, L_prompt+N]、`responses` [B,N]、
+                `response_mask` [B,N]、`token_level_scores` [B,N]、
+                `old_log_probs` [B,N]、`advantages` [B,N] 等，供
+                `compute_advantage` 和 GPU Worker 使用。
         2) repeat G 次后：
            - `batch.batch` 的每个张量第一维 M -> B（B = M * G）；
            - `batch.non_tensor_batch["uid"]`: shape [M] -> [B]；
@@ -373,15 +405,24 @@ class AgentPPOTrainer(RayPPOTrainer):
         for epoch in range(self.config.trainer.total_epochs):
             pprint(f"epoch {epoch}, step {self.global_steps} started")
 
-            # 内层循环：train_dataloader 每次给一个 batch 的 prompt 数据。
+            # 内层循环：train_dataloader 每次给一个 batch 的 prompt 数据，默认为 M=32
             for batch_dict in self.train_dataloader:
-                # 输入：`batch_dict` 是 train_dataloader 这个 batch 的 dict（来自 parquet collate），
-                # 行数维度是 M（默认 32 个 prompt）；值可能是 Tensor 或 np.ndarray。
-                # DataProto 是 verl 的统一数据容器：
-                #   - batch.batch：dict[str, Tensor]，例如 input_ids [M, L_in]、
-                #     attention_mask [M, L_in]、position_ids [M, L_in]（具体 key 以 verl collate 为准）；
-                #   - batch.non_tensor_batch：dict[str, np.ndarray]，例如
-                #     extra_info: shape [M]（每个元素是一个任务 dict）。
+                # 输入来源：train_dataloader 由 `RayPPOTrainer._create_dataloader()` 创建，
+                # 它读取 `TRAIN_DATA` 对应的 train_verl.parquet（默认是
+                # RL/rllm/data/travel_1107_1K_E4M3H3_1212.jsonl 注册后的 parquet）。
+                # `batch_dict` 是这个 dataloader 本轮 collate 出来的 M 条 Prompt（默认 M=32）；
+                # 值可能是 Tensor 或 np.ndarray：
+                #   input_ids:      [M, L_in]，L_in = max_prompt_length = 2048
+                #                   （是 apply_verl_postprocessing 写进去的占位 prompt token，
+                #                    不是实际 Travel query；真实 query 在 extra_info 里）
+                #   attention_mask: [M, L_in]
+                #   position_ids:   [M, L_in]
+                #   extra_info:     np.ndarray [M]，每个元素是一个任务 dict
+                # DataProto.from_single_dict 会按类型拆分：
+                #   - batch.batch：dict[str, Tensor]，装 input_ids/attention_mask/position_ids 等；
+                #   - batch.non_tensor_batch：dict[str, np.ndarray]，装 extra_info/prompt 等；
+                # 此时 `batch` 整体代表“本轮 dataloader 采到的 M 条 Prompt”，
+                # `batch.batch` 是其中的张量部分，后续会被替换/补充为 rollout 生成的数据。
                 batch: DataProto = DataProto.from_single_dict(batch_dict)
 
                 # 给每个原始 prompt 生成一个唯一 uid。
