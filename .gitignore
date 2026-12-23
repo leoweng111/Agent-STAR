@@ -26,6 +26,9 @@ __pycache__
 pyrightconfig.json
 output/
 
+# Downloaded benchmark datasets (kept locally, not committed)
+/Inference/data/
+
 # RL/
 output_traj/
 trajectory/

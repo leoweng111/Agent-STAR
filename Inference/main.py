@@ -1,7 +1,7 @@
 from react_agent import TravelReActAgent 
 import argparse 
 import os 
-from datasets import load_dataset
+from data_utils import load_travel_planner_split
 from datetime import datetime 
 from concurrent.futures import ThreadPoolExecutor, as_completed 
 import json 
@@ -48,7 +48,7 @@ if __name__ == "__main__":
         data = [json.loads(line) for line in open(args.input_file, "r")]
         print(f"Loaded {len(data)} custom queries from {args.input_file}")
     else:
-        data = load_dataset('osunlp/TravelPlanner', args.split, download_mode="force_redownload")[args.split] 
+        data = load_travel_planner_split(args.split)
         print(f"Loaded {len(data)} samples from TravelPlanner[{args.split}]")
         
     # Create output directory  

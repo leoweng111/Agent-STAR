@@ -1,5 +1,5 @@
 import json 
-from datasets import load_dataset
+from data_utils import load_travel_planner_split
 import argparse  
 import os 
 from concurrent.futures import ThreadPoolExecutor, as_completed 
@@ -21,7 +21,7 @@ if __name__ == "__main__":
         data = [json.loads(line) for line in open(args.path, "r")]
         print(f"Loaded {len(data)} custom queries from {args.path}")
     else:
-        data = load_dataset('osunlp/TravelPlanner', args.split, download_mode="force_redownload")[args.split] 
+        data = load_travel_planner_split(args.split)
         print(f"Loaded {len(data)} samples from TravelPlanner[{args.split}]")
     
     # Load input file 
