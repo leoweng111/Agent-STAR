@@ -24,13 +24,37 @@ from verl.utils.device import is_cuda_available
 # 阅读本文件前，先建立 4 个最基础的概念：
 #
 # 1. Ray 是什么？
-#    Ray 是一个分布式计算框架。普通 Python 代码在一个进程里顺序执行；
-#    Ray 允许你把一个类/函数标记成“远程对象/远程任务”，交给 Ray 集群里的
-#    其他进程（甚至其他机器）执行。
+#    Ray 是一个分布式计算框架（Anyscale/Ray 项目，不是强化学习框架）。
+#    普通 Python 代码在一个进程里顺序执行；Ray 允许你把一个类/函数标记成
+#    “远程对象/远程任务”，交给 Ray 集群里的进程（甚至其他机器）执行。
 #    - TaskRunner.remote()：在 Ray 里创建一个 TaskRunner 实例（Ray 叫它 Actor）。
-#    - runner.run.remote(...)：把 run() 方法提交给这个远程 Actor 执行，返回一个 future。
-#    - ray.get(future)：等待远程方法执行结束，并拿到返回值/抛出异常。
+#    - runner.run.remote(...)：把 run() 方法提交给这个远程 Actor 执行，返回 ObjectRef。
+#    - ray.get(ref)：等待远程方法执行结束，并拿到返回值/抛出异常。
 #    这样主脚本不用自己管理多机多卡进程，只需要把训练任务提交给 Ray。
+#
+#    【本地多卡也可以用 Ray，不需要云端算力】
+#    - ray.init() 不带地址时，默认就是在当前机器启动一个本地 Ray 集群；
+#      有 10 张本地 GPU，Ray 就能在本机调度 10 张 GPU。
+#    - 如果想让“1 张卡跑 1 个独立任务、并行 10 个任务”，可以用
+#      @ray.remote(num_gpus=1) 定义任务/Worker，创建 10 个远程任务，
+#      Ray 会把它们分别放到 10 张 GPU 上（前提是每个任务只申请 1 张 GPU）。
+#    - 对 Agent-STAR 来说：一个 TaskRunner.remote() 对应“一次训练任务”，
+#      不是 10 个任务；它训练时申请多少 GPU 由 config 里的
+#      trainer.n_gpus_per_node / trainer.nnodes（最终变成 resource_pool_spec）决定。
+#      想并行跑 10 个单卡训练任务，需要创建 10 个 TaskRunner Actor（或 10 个
+#      AgentTrainer/进程），并且每个 config 只申请 1 张 GPU。
+#      在同一个 TaskRunner Actor 上连续调用 10 次 run.remote(...) 默认是串行的，
+#      不是 10 个并行任务（Ray Actor 的方法默认按顺序执行）。
+#
+#    【run() 的参数是项目定义的，不是 Ray 规定的】
+#    - TaskRunner.run(self, config, workflow_class, ..., env_args) 这个函数签名
+#      是 Agent-STAR/rllm 自己定义的；Ray 只负责把参数传到远程 Actor 并执行。
+#    - Ray 的通用写法是：@ray.remote 装饰类/函数 -> .remote(...) 提交调用 ->
+#      ray.get(...) 等待结果。TaskRunner 这个类本身是项目自定义的
+#      （改编自上游 verl 的 main_ppo.TaskRunner），不是 Ray 内置类。
+#    - 路径 RL/rllm/trainer/verl/ 是 rllm 自己的“verl 后端集成层”，
+#      不是上游开源 verl 包；上游 verl 在 RL/verl/verl/（submodule），
+#      代码里通过 from verl... 导入。
 #
 # 2. FSDP / FSDP2 是什么？
 #    FSDP = Fully Sharded Data Parallel（完全分片数据并行），是 PyTorch 的
@@ -99,6 +123,12 @@ def run_ppo_agent(config):
 # num_cpus=1 表示“调度这个 Actor 自身时占 1 个 CPU 名额”，
 # 不是训练用的 GPU 数；训练 GPU 由后面的 resource_pool_spec 管理。
 # 注释里提醒不要把主任务调度到 Ray head 节点上（head 节点通常只做调度）。
+#
+# 注意：TaskRunner 这个类是 Agent-STAR/rllm 自定义的（改编自上游 verl 的
+# verl/trainer/main_ppo.py 里的 TaskRunner），不是 Ray 框架自带的类。
+# Ray 提供的通用机制只有：@ray.remote、Actor.remote()、method.remote()、ray.get()。
+# 至于 run() 接收哪些参数、参数叫 config/agent_class 还是别的名字，完全由
+# 这个项目自己定义；Ray 不关心参数语义，只负责把它们传给远程方法。
 @ray.remote(num_cpus=1)  # please make sure main_task is not scheduled on head
 class TaskRunner:
     """Ray remote class for executing distributed PPO training tasks.
@@ -115,10 +145,28 @@ class TaskRunner:
 
     真正的“for epoch / for batch / rollout / advantage / update_actor”循环在
     AgentPPOTrainer.fit_agent() 里，不在这里。
+
+    关于“并行 10 个任务”：
+    - 一个 TaskRunner Actor = 一个训练任务；
+    - TaskRunner 自身只占 num_cpus=1，真正用多少 GPU 看 config 里
+      trainer.n_gpus_per_node * trainer.nnodes；
+    - 要在本地 10 张卡上并行 10 个单卡任务，需要创建 10 个 TaskRunner Actor
+      （每个 config 设置 n_gpus_per_node=1, nnodes=1），或者用 Ray 的
+      @ray.remote(num_gpus=1) 自定义远程任务函数；
+    - 不要对同一个 TaskRunner Actor 连续调用 10 次 run.remote 期望并行，
+      Ray Actor 默认串行处理方法调用。
     """
 
     def run(self, config, workflow_class=None, workflow_args=None, agent_class=None, env_class=None, agent_args=None, env_args=None):
         """Execute the main PPO training workflow.
+
+        【这个函数签名和参数都是项目自己定义的，不是 Ray 规定的】
+        Ray 只提供“远程调用”语法：
+            runner = TaskRunner.remote()          # 创建远程 Actor
+            ref = runner.run.remote(config=...)    # 提交远程方法，返回 ObjectRef
+            ray.get(ref)                          # 阻塞等待结果
+        至于 run() 需要哪些参数，完全由本文件第 120 行左右这个 def run(...) 决定。
+        AgentTrainer._train_with_verl() 负责把 RL 相关对象打包传进来。
 
         【参数说明：这些参数都是 AgentTrainer._train_with_verl() 通过
         runner.run.remote(...) 传进来的，不一定全都有值。】
