@@ -1,0 +1,19 @@
+notes/04-数据文件与格式说明.md
+  s_3bb97be256326a::t_135e60dad5149c 262-368
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.56-trip",
+  "base_commit_sha": "91bfb03bb5da5d97354552d2d19f34a0a6009183",
+  "prompts": {},
+  "sessions": {
+    "s_3bb97be256326a": {
+      "agent_id": {
+        "tool": "chengxiaobang",
+        "id": "s_pf2biqjudbu9",
+        "model": "DeepSeek-V4.1-Flash"
+      },
+      "human_author": "wengla <wengla@trip.com>"
+    }
+  }
+}
