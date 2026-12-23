@@ -1,0 +1,24 @@
+RL/rllm/trainer/verl/train_agent_ppo.py
+  s_3bb97be256326a::t_c6b97d13cacf0f 44-46
+notes/基础框架须知.md
+  s_3bb97be256326a::t_e4c3359b41f706 116-192
+  s_3bb97be256326a::t_69072d9b2a7b2e 252-253
+  s_3bb97be256326a::t_e11bcd069474c8 18-20
+  s_3bb97be256326a::t_5b11f87bbf1169 405-463
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.56-trip",
+  "base_commit_sha": "9c94b8b227296d479fba981d737da887ea6373bf",
+  "prompts": {},
+  "sessions": {
+    "s_3bb97be256326a": {
+      "agent_id": {
+        "tool": "chengxiaobang",
+        "id": "s_pf2biqjudbu9",
+        "model": "DeepSeek-V4.1-Flash"
+      },
+      "human_author": "wengla <wengla@trip.com>"
+    }
+  }
+}
