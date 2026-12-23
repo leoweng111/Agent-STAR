@@ -1,0 +1,20 @@
+notes/基础框架须知.md
+  s_3bb97be256326a::t_9088d6d3829682 446,450-453
+  s_3bb97be256326a::t_e22a2d4e31e063 897
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.56-trip",
+  "base_commit_sha": "1068eb356d733c9edebac27a250efd77b23dcf75",
+  "prompts": {},
+  "sessions": {
+    "s_3bb97be256326a": {
+      "agent_id": {
+        "tool": "chengxiaobang",
+        "id": "s_pf2biqjudbu9",
+        "model": "DeepSeek-V4.1-Flash"
+      },
+      "human_author": "wengla <wengla@trip.com>"
+    }
+  }
+}
