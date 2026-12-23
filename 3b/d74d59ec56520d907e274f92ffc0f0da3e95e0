@@ -1,0 +1,36 @@
+RL/rllm/trainer/verl/agent_ppo_trainer.py
+  s_3bb97be256326a::t_9a372855e86a08 458-472,477-480,486-490
+  s_3bb97be256326a::t_44122101a38934 947-948
+  s_3bb97be256326a::t_e816851f5445b5 710-715,722-723,727
+  s_3bb97be256326a::t_3e2fdb2fae0604 528-539,545
+  s_3bb97be256326a::t_3649cdd64d01b4 501-504
+  s_3bb97be256326a::t_ee671067079d07 557-561,570,580-583,585
+  s_3bb97be256326a::t_633ebb47738c24 632-634
+  s_3bb97be256326a::t_b33e49f6749981 776-779
+  s_3bb97be256326a::t_6edbfba2d87dbf 872,879,885,892-893
+  s_3bb97be256326a::t_6d0abd633d2c7a 619
+  s_3bb97be256326a::t_d4ab5df6c08295 740-747
+  s_3bb97be256326a::t_7e7c6ad97024ff 905-906
+  s_3bb97be256326a::t_04f0a28aa4cc01 932-934
+  s_3bb97be256326a::t_a335783ce6f9b5 217-328
+  s_3bb97be256326a::t_3433216b244a9f 801-802
+  s_3bb97be256326a::t_dd8003b10f5c20 378-379,381-384,388,399-403,410-411,416-417
+  s_3bb97be256326a::t_3d8c38ee63200d 844-849
+  s_3bb97be256326a::t_2d6023bc3f73af 445-448
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.56-trip",
+  "base_commit_sha": "3bd74d59ec56520d907e274f92ffc0f0da3e95e0",
+  "prompts": {},
+  "sessions": {
+    "s_3bb97be256326a": {
+      "agent_id": {
+        "tool": "chengxiaobang",
+        "id": "s_pf2biqjudbu9",
+        "model": "DeepSeek-V4.1-Flash"
+      },
+      "human_author": "wengla <wengla@trip.com>"
+    }
+  }
+}
