@@ -63,30 +63,60 @@ class AgentPPOTrainer(RayPPOTrainer):
             print("Using trajectory-level advantage, max_prompt_length and max_response_length will be applied episode-wise")
 
     def init_workers(self):
+        """
+        初始化两类“执行设施”，但它们不是同一种东西：
+
+        1) super().init_workers()
+           继承自 verl 的 RayPPOTrainer：在 Ray 里创建 GPU WorkerGroup，
+           例如 actor_rollout_wg（以及可选的 critic_wg / ref_policy_wg / rm_wg），
+           并在 GPU 上加载 FSDP / Megatron 模型；如果 rollout.mode="async"，
+           还会创建 self.async_rollout_manager（AgentLoopManager，用来驱动 vLLM）。
+
+        2) self.agent_execution_engine = AsyncAgentExecutionEngine(...)
+           Agent-STAR/rllm 额外创建的“CPU 侧 Agent 轨迹调度器”。
+           它不是 GPU 模型 worker，而是用来异步调度很多条 Agent/Env 交互：
+           给定一批 env/agent 后，按 n_parallel_agents 并发跑 ReAct 轨迹，
+           通过 rollout_engine（vLLM）生成 token，最后把轨迹交给训练循环。
+
+        调用时机：TaskRunner.run() 里只调用一次，位于 trainer.fit_agent() 之前。
+        """
+        # 第一步：创建 Ray GPU worker groups（ActorRollout/Critic/RefPolicy 等），
+        # 并在 GPU worker 上初始化模型；同时准备好 vLLM/rollout 服务。
         super().init_workers()
 
+        # 读取 Agent 执行引擎的可选附加参数（config.rllm.agent.engine_args）。
         engine_args = OmegaConf.to_container(self.config.rllm.agent.get("engine_args", {})) or {}
         import os
 
+        # ARPO 是一种“按熵分支”的 rollout 变体（默认关闭）。
+        # 普通 GRPO 每个 prompt 采 rollout.n 条（默认 8）；
+        # ARPO 由 execution engine 自己分支扩展，所以这里 effective_n=1。
         arpo_enabled = os.getenv("ARPO", "").strip().lower() == "true"
         effective_n = 1 if arpo_enabled else self.config.actor_rollout_ref.rollout.n
 
+        # n_parallel_agents 控制 AsyncAgentExecutionEngine 同时跑多少条轨迹。
+        # 默认 = train_batch_size * effective_n = 32 * 8 = 256；
+        # 也可以在 engine_args.n_parallel_agents 里手动覆盖。
         n_parallel_agents = engine_args.pop("n_parallel_agents", None) or self.config.data.train_batch_size * effective_n
         print(f"n_parallel_agents: {n_parallel_agents}")
 
+        # 第二步：创建 CPU 侧的异步 Agent 执行引擎。
+        # 它持有 tokenizer、agent/env 类、并发度等配置，并连接上一步的 vLLM
+        # rollout manager；但此时还没有创建具体的 env/agent 实例
+        # （具体实例在每一步的 init_envs_and_agents() 里按 batch 行创建）。
         self.agent_execution_engine = AsyncAgentExecutionEngine(
-            rollout_engine=self.async_rollout_manager,
+            rollout_engine=self.async_rollout_manager,  # 上一步创建的 vLLM 异步 rollout 管理器
             config=self.config,
-            engine_name="verl",
+            engine_name="verl",                         # 使用 VerlEngine 调 vLLM
             tokenizer=self.tokenizer,
             model_path=self.config.actor_rollout_ref.model.path,
-            max_steps=self.config.rllm.agent.max_steps,
+            max_steps=self.config.rllm.agent.max_steps,  # 单条 ReAct 轨迹最大步数（默认 60）
             max_response_length=self.config.data.max_response_length,
             max_prompt_length=self.config.data.max_prompt_length,
-            agent_class=self.agent_class,
-            agent_args=self.agent_args,
-            env_class=self.env_class,
-            env_args=self.env_args,
+            agent_class=self.agent_class,               # TravelAgentFormat
+            agent_args=self.agent_args,                 # tools/parser_name/system_prompt
+            env_class=self.env_class,                   # TravelToolEnvironment
+            env_args=self.env_args,                     # tools/reward_fn/max_steps
             enforce_max_prompt_length=self.config.rllm.stepwise_advantage.enable,
             trajectory_timeout=self.config.rllm.agent.trajectory_timeout,
             overlong_filter=self.config.rllm.agent.get("overlong_filter", False),
@@ -97,22 +127,64 @@ class AgentPPOTrainer(RayPPOTrainer):
 
     def init_envs_and_agents(self, batch, current_training_step=0, validation=False):
         """
-        Initialize environment depending on env_class with the necessary extra_info, also set uid of the batch.
+        为当前 batch 的每一行创建一套独立的 env + agent 实例，并交给
+        self.agent_execution_engine 使用。
+
+        为什么需要这个函数？
+        - init_workers() 只创建了“GPU 模型 worker”和“Agent 执行引擎”；
+        - 一个训练 step 里，batch 已经被 repeat 成 256 行（32 prompt × 8），
+          每一行都要独立跑一条 ReAct 轨迹，因此需要：
+            * 256 个 TravelToolEnvironment（各自保存 task、step_count、tools）；
+            * 256 个 TravelAgentFormat（各自保存 messages、当前 observation）；
+        - 这些 env/agent 都是普通 Python 对象，运行在 TaskRunner/CPU 进程里，
+          不是 GPU worker；真正调 GPU 生成 token 的是 agent_execution_engine
+          背后的 vLLM rollout manager。
+
+        输入：
+          batch.non_tensor_batch["extra_info"]：每一行对应的原始任务 dict；
+          current_training_step：当前训练步数，传给 env 供 PLANNER_R1 课程奖励使用；
+          validation：是否验证阶段（False=训练，True=验证；会影响 env 行为，
+                      例如 TravelToolEnvironment 只在训练时随机注入工具错误）。
+
+        输出/副作用：
+          - 返回 envs 列表；
+          - 同时把 envs / agents 写进 self.agent_execution_engine，
+            供后续 trajectory_generator() 按 idx 取用。
         """
+        # batch 的每一行都携带原始样本（extra_info）；tolist() 转成 Python list。
+        # 默认 256 行，所以 env_args 里有 256 个任务 dict。
         env_args = batch.non_tensor_batch["extra_info"].tolist()
 
+        # 合并构造参数：config 里的默认参数 + 脚本/AgentTrainer 显式传入的参数；
+        # 右边的 self.agent_args / self.env_args 优先级更高（后写覆盖前写）。
         full_agent_args = dict(self.config.rllm.agent.get("agent_args", {})) | self.agent_args
         base_env_args = dict(self.config.rllm.env.get("env_args", {})) | self.env_args
 
         def _create_env(i):
+            # 兼容 extra_info 以 JSON 字符串形式存在的情况。
             if isinstance(env_args[i], str):
                 env_args[i] = json.loads(env_args[i])
-            return i, self.env_class.from_dict({**env_args[i], **base_env_args, "current_training_step": current_training_step, "validation": validation})
+
+            # 把“该行任务 + 全局 env 参数 + 当前步数/是否验证”合并后交给
+            # TravelToolEnvironment.from_dict()：
+            #   - tools / reward_fn / max_steps / current_training_step / validation
+            #     会被 from_dict 取出作为构造函数参数；
+            #   - 剩下的 org/dest/days/query/local_constraint/budget... 成为 env.task。
+            # 每一行都创建独立 env，避免不同轨迹的 step_count / task 互相干扰。
+            return i, self.env_class.from_dict({
+                **env_args[i],
+                **base_env_args,
+                "current_training_step": current_training_step,
+                "validation": validation,
+            })
 
         def _create_agent(i):
+            # 每个 env 配一个独立 agent：独立 messages / current_observation / trajectory。
+            # TravelAgentFormat(**full_agent_args) 会初始化 tools、parser 和系统提示。
             return i, self.agent_class(**full_agent_args)
-        
+
         # print(f"Hitting create env ... ")
+        # 用线程池并行创建 256 个 env；envs[idx] 按原 batch 行号放回，保持顺序。
         # Create environments in parallel while preserving order
         envs = [None] * len(env_args)
         with ThreadPoolExecutor(max_workers=64) as executor:
@@ -120,8 +192,9 @@ class AgentPPOTrainer(RayPPOTrainer):
             for future in as_completed(env_futures):
                 idx, env = future.result()
                 envs[idx] = env
-                
+
         # print(f"Hitting create agent ... ")
+        # 同样并行创建 256 个 agent，并按行号保持顺序。
         # Create agents in parallel while preserving order
         agents = [None] * len(envs)
         with ThreadPoolExecutor(max_workers=64) as executor:
@@ -129,6 +202,11 @@ class AgentPPOTrainer(RayPPOTrainer):
             for future in as_completed(agent_futures):
                 idx, agent = future.result()
                 agents[idx] = agent
+
+        # 把 envs/agents 列表交给执行引擎；update_envs_and_agents() 会：
+        #   - 保存 self.envs / self.agents；
+        #   - 给每个 env 设置 env.idx = idx；
+        #   - 后续 trajectory_generator() 按 env_idx 取对应的一对 env/agent 跑轨迹。
         self.agent_execution_engine.update_envs_and_agents(envs, agents)
         return envs
 
