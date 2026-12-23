@@ -1,0 +1,27 @@
+Inference/data_utils.py
+  s_3bb97be256326a::t_75371eac582082 1-19
+Inference/main.py
+  s_3bb97be256326a::t_4905d3aa1092a2 4
+  s_3bb97be256326a::t_921d8fa6f827ce 51
+.gitignore
+  s_3bb97be256326a::t_e8e08612bdb7f1 29-31
+Inference/post_process.py
+  s_3bb97be256326a::t_d82e67a707d7a5 2
+  s_3bb97be256326a::t_328d88343e9ef5 24
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.56-trip",
+  "base_commit_sha": "7262d92337e232f1947e685b2ab3ee322819d785",
+  "prompts": {},
+  "sessions": {
+    "s_3bb97be256326a": {
+      "agent_id": {
+        "tool": "chengxiaobang",
+        "id": "s_pf2biqjudbu9",
+        "model": "DeepSeek-V4.1-Flash"
+      },
+      "human_author": "wengla <wengla@trip.com>"
+    }
+  }
+}
