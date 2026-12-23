@@ -307,6 +307,8 @@ class TaskRunner:
         # Map roles to their corresponding remote worker classes.
         # Role 是 verl 定义的逻辑角色枚举；ray.remote(类) 把 Worker 类包装成
         # Ray 的远程类（ActorClass）。这样后面才能用 Ray 在远程 GPU 上创建它。
+        # WorkerRemote = ray.remote(MyWorker)   # 先得到ActorClass
+        # actor = WorkerRemote.remote()         # 再得到远程实例
         role_worker_mapping = {
             Role.ActorRollout: ray.remote(actor_rollout_cls),
             Role.Critic: ray.remote(CriticWorker),

@@ -265,7 +265,7 @@ class AgentPPOTrainer(RayPPOTrainer):
              * `extra_info`: np.ndarray [M]，元素是原始任务 dict（query/org/dest/...）
              * `prompt` / `reward_model` / `index` 等：非张量字段，np.ndarray [M]
                （具体字段以 `RLHFDataset.__getitem__` 返回为准）
-           - `DataProto.from_single_dict(batch_dict)` 会按类型拆分：
+           - `DataProto.from_single_dict(batch_dict)` 会按类型拆分，拆分为张量字段，以及非张量字段：
              * `batch.batch`：dict[str, Tensor]（TensorDict），装所有 Tensor 字段，
                如上述 `input_ids` [M, L_in]、`attention_mask` [M, L_in]、
                `position_ids` [M, L_in]；
@@ -511,6 +511,27 @@ class AgentPPOTrainer(RayPPOTrainer):
                         #   generate_metrics: 普通 dict，示例：
                         #     {"traj/steps_mean": 12.3, "traj/reward_time_mean": 0.42,
                         #      "tool/SearchFlight": 2.1, "termination/ENV_DONE": 240, ...}
+
+                        # final_gen_batch_output: DataProto
+                        # ├─ batch: TensorDict（dict-like）
+                        # │    ├─ "input_ids":          Tensor [B, L_prompt + N]
+                        # │    ├─ "attention_mask":     Tensor [B, L_prompt + N]
+                        # │    ├─ "position_ids":       Tensor [B, L_prompt + N]
+                        # │    ├─ "prompts":            Tensor [B, L_prompt]
+                        # │    ├─ "responses":          Tensor [B, N]
+                        # │    ├─ "response_mask":      Tensor [B, N]
+                        # │    └─ "token_level_scores": Tensor [B, N]
+                        # ├─ non_tensor_batch: {}（默认这条轨迹数据里为空）
+                        # └─ meta_info: {}
+
+                        # 能不能把它看成 dict？
+                        #
+                        # 不能直接把它当成普通 dict，但可以把它近似看成“结构化 dict”。
+                        # final_gen_batch_output 本身不是 dict；
+                        # final_gen_batch_output.batch 是 TensorDict，它才是“key -> Tensor”的 dict-like 容器；
+                        # final_gen_batch_output.non_tensor_batch 是“key -> np.ndarray”的 dict；
+                        # final_gen_batch_output.meta_info 是普通 dict。
+
                         print(f"Hitting generate agent trajectory")
                         final_gen_batch_output, generate_metrics = self.generate_agent_trajectory(timing_raw=timing_raw, meta_info=batch.meta_info)
                         # ARPO 路径（当前默认关闭）：
